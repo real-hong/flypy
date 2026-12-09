@@ -1,0 +1,9 @@
+/build*/
+/dist/
+/vm-centos7/
+/compile_commands.json
+/.cache/
+*.tmp.*
+*.swp
+*~
+.DS_Store
