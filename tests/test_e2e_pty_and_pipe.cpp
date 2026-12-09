@@ -506,6 +506,10 @@ FLYPY_TEST(E2EPtyAndPipe, PtyMouseAltScreenCursorSigwinchSigpipeAndBackpressure)
                 break;
             }
         }
+        if (!done) {
+            ::kill(pid, SIGKILL);
+            (void)::waitpid(pid, &wstatus, 0);
+        }
         ::close(outer_master);
         ASSERT_TRUE(done);
         EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
@@ -619,5 +623,309 @@ FLYPY_TEST(E2EPtyAndPipe, PtyMouseAltScreenCursorSigwinchSigpipeAndBackpressure)
         ASSERT_EQ(::waitpid(pid_bp, &wst_bp, 0), pid_bp);
         EXPECT_TRUE(WIFEXITED(wst_bp) && WEXITSTATUS(wst_bp) == 0);
         EXPECT_EQ(z_cnt, 160u * 1024u);
+    }
+}
+
+FLYPY_TEST(E2EPtyAndPipe, FishOscDcsTerminalRepliesKittyCsiUAndLiveFishShell) {
+    // 1. Deterministic protocol regression: fish 4.x startup OSC 11 / DCS XTVERSION / XTGETTCAP / APC replies
+    //    + Kitty Keyboard Protocol (`\x1b[=5u`, `CSI u` with NumLock +128, shifted alternate keys, KeyRelease `:3`)
+    {
+        const auto outer_pty = allocate_pty_nosudo();
+        ASSERT_TRUE(outer_pty.has_value());
+        const int outer_master = outer_pty->master_fd;
+        const int outer_slave = ::open(outer_pty->slave_path.c_str(), O_RDWR | O_NOCTTY);
+        ASSERT_GE(outer_slave, 0);
+
+        struct termios raw_t{};
+        if (::tcgetattr(outer_slave, &raw_t) == 0) {
+            ::cfmakeraw(&raw_t);
+            (void)::tcsetattr(outer_slave, TCSANOW, &raw_t);
+        }
+        struct winsize ws{.ws_row = 24, .ws_col = 80, .ws_xpixel = 0, .ws_ypixel = 0};
+        (void)::ioctl(outer_slave, TIOCSWINSZ, &ws);
+
+        const std::string cap_file =
+            "/tmp/flypy_pty_fish_proto_" + std::to_string(static_cast<long>(::getpid())) + ".bin";
+        ::unlink(cap_file.c_str());
+
+        const std::string expected =
+            "\x1b[?0u"
+            "\x1bP>|kitty(0.40.0)\x1b\\"
+            "\x1b]11;rgb:1e1e/2222/2a2a\x1b\\"
+            "\x1b]11;rgb:0000/0000/0000\x07"
+            "\x1bP1+r696e646e=38\x1b\\"
+            "\x1b_Gi=31;OK\x1b\\"
+            "\x1b[?62;22c"
+            "\x1b[57441;2u"
+            "小鹤CentOS7！"
+            "\x1b[97;1:3u"
+            "ok";
+
+        // Child emits fish 4.x startup queries + enables `\x1b[=5u`, then captures exact `expected.size()` bytes
+        const std::string child_script =
+            "stty -echo raw; "
+            "printf 'FISH_RDY\\033[?u\\033[>0q\\033]11;?\\033\\\\\\033P+q696e646e\\033\\\\\\033[0c\\033[=5u'; "
+            "head -c " + std::to_string(expected.size()) + " > " + cap_file + "; "
+            "exit 0";
+
+        const pid_t pid = ::fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            ::close(outer_master);
+            ::dup2(outer_slave, STDIN_FILENO);
+            ::dup2(outer_slave, STDOUT_FILENO);
+            ::dup2(outer_slave, STDERR_FILENO);
+            if (outer_slave > 2) ::close(outer_slave);
+            execl(FLYPY_BIN_PATH, FLYPY_BIN_PATH, "shell", "--", "/bin/sh", "-c", child_script.c_str(), nullptr);
+            _exit(127);
+        }
+        ::close(outer_slave);
+
+        std::string screen;
+        auto drain = [&](int ms) {
+            struct pollfd pfd{.fd = outer_master, .events = POLLIN, .revents = 0};
+            const std::int64_t dl = monotonic_ms() + ms;
+            while (monotonic_ms() < dl) {
+                if (::poll(&pfd, 1, 15) > 0 && (pfd.revents & POLLIN) != 0) {
+                    char buf[4096];
+                    const ssize_t n = ::read(outer_master, buf, sizeof(buf));
+                    if (n > 0) screen.append(buf, static_cast<std::size_t>(n));
+                    else break;
+                }
+            }
+        };
+
+        const std::int64_t rdy_dl = monotonic_ms() + 3000;
+        while (monotonic_ms() < rdy_dl && screen.find("\x1b[=5u") == std::string::npos) {
+            drain(25);
+        }
+        ASSERT_NE(screen.find("FISH_RDY"), std::string::npos);
+        ASSERT_NE(screen.find("\x1b[?u"), std::string::npos);
+        ASSERT_NE(screen.find("\x1b[=5u"), std::string::npos);
+
+        auto write_chunk = [&](std::string_view sv) {
+            std::size_t off = 0;
+            while (off < sv.size()) {
+                const ssize_t nw = ::write(outer_master, sv.data() + off, sv.size() - off);
+                if (nw > 0) off += static_cast<std::size_t>(nw);
+                else if (nw < 0 && errno == EINTR) continue;
+                else break;
+            }
+        };
+
+        // (a) Terminal automated responses (both full-packet and 1-byte fragmented streaming): 119 bytes total
+        write_chunk("\x1b[?0u");                             // 7B  Kitty query response (must pass untouched!)
+        write_chunk("\x1bP>|kitty(0.40.0)\x1b\\");            // 20B XTVERSION DCS reply
+        write_chunk("\x1b]11;rgb:1e1e/2222/2a2a\x1b\\");      // 26B OSC 11 ST-terminated reply
+        write_slow_keys(outer_master, "\x1b]11;rgb:0000/0000/0000\x07", 800); // 25B 1-byte-fragmented OSC 11 BEL reply
+        write_slow_keys(outer_master, "\x1bP1+r696e646e=38\x1b\\", 800);      // 19B 1-byte-fragmented XTGETTCAP DCS reply
+        write_chunk("\x1b_Gi=31;OK\x1b\\");                   // 13B Kitty graphics APC reply
+        write_chunk("\x1b[?62;22c");                          // 9B  DA1 reply
+
+        // (b) Kitty Keyboard Protocol (`\x1b[=5u`) typing: 39 bytes total
+        //     - Type "xnhe" then Esc with NumLock (+128 -> mod 129) `\x1b[27;129u` -> cancels composition (0B)
+        write_slow_keys(outer_master, "xnhe", 1200);
+        write_chunk("\x1b[27;129u");
+        //     - Type "xnhe", press standalone Left-Shift `\x1b[57441;2u` (11B passthrough, keeps preedit!),
+        //       release Left-Shift `\x1b[57441;1:3u` (ignored while composing, 0B), then Space `\x1b[32;129u` -> "小鹤" (6B)
+        write_slow_keys(outer_master, "xnhe", 1200);
+        write_chunk("\x1b[57441;2u");
+        write_chunk("\x1b[57441;1:3u");
+        write_chunk("\x1b[32;129u");
+        //     - Shift+c `\x1b[99:67;2u` -> 'C' enters TempEnglish + "entOS7" + `\x1b[32u` -> commits "CentOS7" (7B)
+        write_chunk("\x1b[99:67;2u");
+        write_slow_keys(outer_master, "entOS7", 1200);
+        write_chunk("\x1b[32u");
+        //     - Shift+1 `\x1b[49:33;2u` -> '!' maps to Chinese full-width "！" (3B)
+        write_chunk("\x1b[49:33;2u");
+        //     - KeyRelease 'a' while idle `\x1b[97;1:3u` -> forwarded verbatim (10B), NOT typed as 'a'!
+        write_chunk("\x1b[97;1:3u");
+        //     - Ctrl+Space with NumLock `\x1b[32;133u` -> toggles to DirectEnglish (0B), then "ok" -> "ok" (2B)
+        write_chunk("\x1b[32;133u");
+        write_slow_keys(outer_master, "ok", 1200);
+
+        int wstatus = 0;
+        const std::int64_t exit_dl = monotonic_ms() + 4000;
+        bool done = false;
+        while (monotonic_ms() < exit_dl) {
+            drain(30);
+            if (::waitpid(pid, &wstatus, WNOHANG) == pid) {
+                done = true;
+                break;
+            }
+        }
+        if (!done) {
+            ::kill(pid, SIGKILL);
+            (void)::waitpid(pid, &wstatus, 0);
+        }
+        if (!done) {
+            ::kill(pid, SIGKILL);
+            (void)::waitpid(pid, &wstatus, 0);
+        }
+        ::close(outer_master);
+        ASSERT_TRUE(done);
+        EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+        // Verify PtyShell automatically emitted `\x1b[=0u` on exit because child left `\x1b[=5u` enabled!
+        EXPECT_NE(screen.find("\x1b[=0u"), std::string::npos);
+
+        FILE* fp = std::fopen(cap_file.c_str(), "rb");
+        ASSERT_TRUE(fp != nullptr);
+        std::string cap(256, '\0');
+        cap.resize(std::fread(cap.data(), 1, cap.size(), fp));
+        std::fclose(fp);
+        ::unlink(cap_file.c_str());
+
+        EXPECT_EQ(cap, expected);
+    }
+
+    // 2. Live `/usr/bin/fish` interactive session test (runs automatically whenever fish is installed on host)
+    if (::access("/usr/bin/fish", X_OK) == 0) {
+        const auto outer_pty = allocate_pty_nosudo();
+        ASSERT_TRUE(outer_pty.has_value());
+        const int outer_master = outer_pty->master_fd;
+        const int outer_slave = ::open(outer_pty->slave_path.c_str(), O_RDWR | O_NOCTTY);
+        ASSERT_GE(outer_slave, 0);
+
+        struct termios raw_t{};
+        if (::tcgetattr(outer_slave, &raw_t) == 0) {
+            ::cfmakeraw(&raw_t);
+            (void)::tcsetattr(outer_slave, TCSANOW, &raw_t);
+        }
+        struct winsize ws{.ws_row = 24, .ws_col = 80, .ws_xpixel = 0, .ws_ypixel = 0};
+        (void)::ioctl(outer_slave, TIOCSWINSZ, &ws);
+
+        const pid_t pid = ::fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            ::close(outer_master);
+            ::dup2(outer_slave, STDIN_FILENO);
+            ::dup2(outer_slave, STDOUT_FILENO);
+            ::dup2(outer_slave, STDERR_FILENO);
+            if (outer_slave > 2) ::close(outer_slave);
+            ::setenv("TERM", "xterm-256color", 1);
+            execl(FLYPY_BIN_PATH, FLYPY_BIN_PATH, "shell", "--", "/usr/bin/fish", "--no-config", "-i", nullptr);
+            _exit(127);
+        }
+        ::close(outer_slave);
+
+        auto write_chunk = [&](std::string_view sv) {
+            std::size_t off = 0;
+            while (off < sv.size()) {
+                const ssize_t nw = ::write(outer_master, sv.data() + off, sv.size() - off);
+                if (nw > 0) off += static_cast<std::size_t>(nw);
+                else if (nw < 0 && errno == EINTR) continue;
+                else break;
+            }
+        };
+
+        std::string screen;
+        std::size_t scanned = 0;
+        auto pump_terminal = [&](int ms) {
+            struct pollfd pfd{.fd = outer_master, .events = POLLIN, .revents = 0};
+            const std::int64_t dl = monotonic_ms() + ms;
+            while (monotonic_ms() < dl) {
+                if (::poll(&pfd, 1, 15) > 0 && (pfd.revents & POLLIN) != 0) {
+                    char buf[4096];
+                    const ssize_t n = ::read(outer_master, buf, sizeof(buf));
+                    if (n <= 0) break;
+                    screen.append(buf, static_cast<std::size_t>(n));
+
+                    // Emulate real Kitty terminal responding to fish startup queries
+                    while (scanned < screen.size()) {
+                        const std::string_view rem(screen.data() + scanned, screen.size() - scanned);
+                        const auto esc = rem.find('\x1b');
+                        if (esc == std::string_view::npos) {
+                            scanned = screen.size();
+                            break;
+                        }
+                        scanned += esc;
+                        const std::string_view tail(screen.data() + scanned, screen.size() - scanned);
+                        if (tail.starts_with("\x1b[?u")) {
+                            write_chunk("\x1b[?0u");
+                            scanned += 4;
+                        } else if (tail.starts_with("\x1b[>0q")) {
+                            write_chunk("\x1bP>|kitty(0.40.0)\x1b\\");
+                            scanned += 5;
+                        } else if (tail.starts_with("\x1b]11;?\x1b\\")) {
+                            write_chunk("\x1b]11;rgb:1e1e/2222/2a2a\x1b\\");
+                            scanned += 8;
+                        } else if (tail.starts_with("\x1bP+q696e646e\x1b\\")) {
+                            write_chunk("\x1bP1+r696e646e=38\x1b\\");
+                            scanned += 14;
+                        } else if (tail.starts_with("\x1bP+q71756572792d6f732d6e616d65\x1b\\")) {
+                            write_chunk("\x1bP0+r71756572792d6f732d6e616d65\x1b\\");
+                            scanned += 32;
+                        } else if (tail.starts_with("\x1b[6n")) {
+                            write_chunk("\x1b[1;1R");
+                            scanned += 4;
+                        } else if (tail.starts_with("\x1b[0c")) {
+                            write_chunk("\x1b[?62;22c");
+                            scanned += 4;
+                        } else {
+                            ++scanned;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Wait for fish prompt readiness (`> `)
+        const std::int64_t prompt_dl = monotonic_ms() + 4000;
+        while (monotonic_ms() < prompt_dl && screen.find("> ") == std::string::npos) {
+            pump_terminal(40);
+        }
+        ASSERT_NE(screen.find("> "), std::string::npos);
+
+        // Ensure zero garbled XTVERSION / OSC 11 characters leaked onto the fish prompt!
+        EXPECT_EQ(screen.find("可itty"), std::string::npos);
+        EXPECT_EQ(screen.find("kitty(0.40.0)"), std::string::npos);
+        EXPECT_EQ(screen.find("rgb:1e1e"), std::string::npos);
+
+        const std::size_t after_handshake_pos = screen.size();
+
+        // Toggle English via Kitty CSI u Ctrl+Space (`\x1b[32;5u`), type `echo FISH_OK_`, toggle back to Chinese,
+        // type `xnheulpb ` -> `小鹤双拼`, toggle English, type `_END`, press Enter (`\x1b[13u`), then `exit\r`!
+        auto send_and_pump = [&](std::string_view sv, int wait_ms) {
+            write_chunk(sv);
+            pump_terminal(wait_ms);
+        };
+        send_and_pump("\x1b[32;5u", 20);
+        for (char c : std::string_view("echo FISH_OK_")) {
+            send_and_pump(std::string_view(&c, 1), 10);
+        }
+        send_and_pump("\x1b[32;5u", 20);
+        for (char c : std::string_view("xnheulpb ")) {
+            send_and_pump(std::string_view(&c, 1), 15);
+        }
+        send_and_pump("\x1b[32;5u", 20);
+        for (char c : std::string_view("_END")) {
+            send_and_pump(std::string_view(&c, 1), 10);
+        }
+        send_and_pump("\x1b[13u", 250);
+        for (char c : std::string_view("exit\r")) {
+            send_and_pump(std::string_view(&c, 1), 15);
+        }
+
+        int wstatus = 0;
+        const std::int64_t exit_dl = monotonic_ms() + 4000;
+        bool done = false;
+        while (monotonic_ms() < exit_dl) {
+            pump_terminal(30);
+            if (::waitpid(pid, &wstatus, WNOHANG) == pid) {
+                done = true;
+                break;
+            }
+        }
+        if (!done) {
+            ::kill(pid, SIGKILL);
+            (void)::waitpid(pid, &wstatus, 0);
+        }
+        ::close(outer_master);
+        ASSERT_TRUE(done);
+        EXPECT_TRUE(WIFEXITED(wstatus));
+
+        const std::string_view post_prompt(screen.data() + after_handshake_pos,
+                                           screen.size() - after_handshake_pos);
+        EXPECT_NE(post_prompt.find("FISH_OK_小鹤双拼_END"), std::string_view::npos);
     }
 }

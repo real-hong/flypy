@@ -79,11 +79,21 @@ private:
     std::string to_stdout_buf_;
     std::size_t to_stdout_off_ = 0;
 
-    // Input parser state (Bracketed Paste + UTF-8 + CSI escape timeout disambiguation)
+    // Input parser state (Bracketed Paste + OSC/DCS/APC terminal query replies + UTF-8 + CSI escape timeout)
+    enum class InputCtrlStringState : std::uint8_t {
+        None = 0,
+        Body = 1,
+        SawEsc = 2,
+    };
+
     std::string in_pending_;
     std::int64_t esc_pending_since_ms_ = 0;
     bool in_bracketed_paste_ = false;
     bool child_wants_bracketed_paste_ = false;
+    bool child_pushed_kitty_kbd_ = false;
+    bool child_set_kitty_kbd_ = false;
+    InputCtrlStringState in_ctrl_str_state_ = InputCtrlStringState::None;
+    std::int64_t in_ctrl_str_since_ms_ = 0;
 
     // Child output streaming UTF-8 & ANSI CSI state machine
     ChildStreamState child_state_ = ChildStreamState::Ground;

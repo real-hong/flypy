@@ -46,23 +46,49 @@ void handle_pty_signal(int sig) noexcept {
     return true;
 }
 
-[[nodiscard]] std::uint8_t decode_xterm_mod_param(int mod_param) noexcept {
-    if (mod_param <= 1) return kModNone;
-    const int bits = mod_param - 1;
-    std::uint8_t mods = kModNone;
-    if ((bits & 1) != 0) mods |= kModShift;
-    if ((bits & 2) != 0) mods |= kModAlt;
-    if ((bits & 4) != 0) mods |= kModCtrl;
-    if ((bits & 8) != 0) mods |= kModSuper;
-    return mods;
+struct ParsedCsiModEvent {
+    std::uint8_t mods = static_cast<std::uint8_t>(kModNone);
+    bool caps_lock = false;
+    bool has_hyper_or_meta = false;
+    int event_type = 1; // 1 = press, 2 = repeat, 3 = release (Kitty keyboard protocol)
+};
+
+[[nodiscard]] ParsedCsiModEvent decode_csi_mod_field(std::string_view mod_field) noexcept {
+    ParsedCsiModEvent out{};
+    if (mod_field.empty()) return out;
+
+    const auto colon = mod_field.find(':');
+    const std::string_view mod_part = (colon == std::string_view::npos) ? mod_field : mod_field.substr(0, colon);
+    const std::string_view ev_part = (colon == std::string_view::npos) ? std::string_view{} : mod_field.substr(colon + 1);
+
+    if (!ev_part.empty()) {
+        const long ev = std::strtol(std::string(ev_part).c_str(), nullptr, 10);
+        if (ev >= 1 && ev <= 3) {
+            out.event_type = static_cast<int>(ev);
+        }
+    }
+    if (!mod_part.empty()) {
+        const long mp = std::strtol(std::string(mod_part).c_str(), nullptr, 10);
+        if (mp > 1 && mp <= 512) {
+            const int bits = static_cast<int>(mp - 1);
+            if ((bits & 1) != 0) out.mods |= kModShift;
+            if ((bits & 2) != 0) out.mods |= kModAlt;
+            if ((bits & 4) != 0) out.mods |= kModCtrl;
+            if ((bits & 8) != 0) out.mods |= kModSuper;
+            if ((bits & (16 | 32)) != 0) out.has_hyper_or_meta = true;
+            if ((bits & 64) != 0) out.caps_lock = true;
+            // bit 7 (128) is NumLock in Kitty keyboard protocol — masked out intentionally!
+        }
+    }
+    return out;
 }
 
-[[nodiscard]] std::uint8_t parse_csi_cursor_mods(std::string_view params) noexcept {
+[[nodiscard]] ParsedCsiModEvent parse_csi_cursor_mod_event(std::string_view params) noexcept {
     const auto semi = params.find(';');
-    if (semi == std::string_view::npos) return static_cast<std::uint8_t>(kModNone);
-    const std::string mod_s(params.substr(semi + 1));
-    const long v = std::strtol(mod_s.c_str(), nullptr, 10);
-    return (v > 1 && v <= 16) ? decode_xterm_mod_param(static_cast<int>(v)) : static_cast<std::uint8_t>(kModNone);
+    if (semi == std::string_view::npos) return {};
+    const std::string_view rest = params.substr(semi + 1);
+    const auto semi2 = rest.find(';');
+    return decode_csi_mod_field(semi2 == std::string_view::npos ? rest : rest.substr(0, semi2));
 }
 
 [[nodiscard]] bool is_safe_burst_paste_chunk(std::string_view chunk) noexcept {
@@ -337,6 +363,18 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
                                 status_bar_dirty_ = true;
                             }
                         }
+                    } else if (ch == 'u' && !child_csi_buf_.empty()) {
+                        // Track child Kitty keyboard protocol activation (`\x1b[=5u`, `\x1b[>1u`, `\x1b[<u`)
+                        const char p0 = child_csi_buf_.front();
+                        if (p0 == '>') {
+                            child_pushed_kitty_kbd_ = true;
+                        } else if (p0 == '<') {
+                            child_pushed_kitty_kbd_ = false;
+                            child_set_kitty_kbd_ = false;
+                        } else if (p0 == '=') {
+                            child_set_kitty_kbd_ =
+                                (child_csi_buf_ != "=0" && !child_csi_buf_.starts_with("=0;"));
+                        }
                     }
                 }
                 child_csi_buf_.clear();
@@ -408,6 +446,48 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
     constexpr std::string_view kPasteEnd = "\x1b[201~";
 
     while (!in_pending_.empty()) {
+        // 0. Streaming OSC (`\x1b]...`) / DCS (`\x1bP...`) / APC (`\x1b_...`) / PM / SOS terminal reply passthrough:
+        //    Forwards automated terminal query replies (e.g. fish 4.x XTVERSION, OSC 11 bg color, XTGETTCAP)
+        //    100% intact to the child shell until BEL (0x07) or ST (`\x1b\`) without feeding bytes into ImeSession!
+        if (in_ctrl_str_state_ != InputCtrlStringState::None) {
+            std::size_t idx = 0;
+            bool finished = false;
+            while (idx < in_pending_.size()) {
+                const auto uch = static_cast<std::uint8_t>(in_pending_[idx]);
+                ++idx;
+                if (in_ctrl_str_state_ == InputCtrlStringState::SawEsc) {
+                    if (uch == '\\' || uch == 0x07u) {
+                        in_ctrl_str_state_ = InputCtrlStringState::None;
+                        in_ctrl_str_since_ms_ = 0;
+                        finished = true;
+                        break;
+                    }
+                    if (uch != 0x1Bu) {
+                        in_ctrl_str_state_ = InputCtrlStringState::Body;
+                    }
+                } else {
+                    if (uch == 0x07u) {
+                        in_ctrl_str_state_ = InputCtrlStringState::None;
+                        in_ctrl_str_since_ms_ = 0;
+                        finished = true;
+                        break;
+                    }
+                    if (uch == 0x1Bu) {
+                        in_ctrl_str_state_ = InputCtrlStringState::SawEsc;
+                    }
+                }
+            }
+            queue_to_child(std::string_view(in_pending_).substr(0, idx));
+            in_pending_.erase(0, idx);
+            if (!finished && timeout_expired && in_ctrl_str_since_ms_ != 0 &&
+                (monotonic_ms() - in_ctrl_str_since_ms_) >= 500) {
+                in_ctrl_str_state_ = InputCtrlStringState::None;
+                in_ctrl_str_since_ms_ = 0;
+            }
+            if (finished) continue;
+            break;
+        }
+
         // 1. Inside Bracketed Paste mode: forward raw bytes untouched until \x1b[201~
         if (in_bracketed_paste_) {
             const auto end_pos = in_pending_.find(kPasteEnd);
@@ -506,6 +586,30 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
 
             const char b1 = in_pending_[1];
 
+            // Handle OSC (`\x1b]`), DCS (`\x1bP`), APC (`\x1b_`), PM (`\x1b^`), SOS (`\x1bX`) terminal query responses
+            // (such as fish 4.x `OSC 11` background color, `XTVERSION`, `XTGETTCAP`, and Kitty graphics replies)
+            if (b1 == ']' || b1 == 'P' || b1 == '_' || b1 == '^' || b1 == 'X') {
+                if (in_pending_.size() == 2) {
+                    if (!timeout_expired) {
+                        if (esc_pending_since_ms_ == 0) esc_pending_since_ms_ = monotonic_ms();
+                        break;
+                    }
+                    // Lone 2-byte `\x1b]` / `\x1bP` after 25ms timeout -> human Alt+Key press!
+                    esc_pending_since_ms_ = 0;
+                    const std::string alt_seq = in_pending_.substr(0, 2);
+                    in_pending_.erase(0, 2);
+                    feed_ime_key(KeyEvent::ascii(b1, kModAlt), alt_seq);
+                    continue;
+                }
+                // >= 3 bytes starting with `\x1b]` / `\x1bP` / `\x1b_`: automated terminal control string!
+                esc_pending_since_ms_ = 0;
+                queue_to_child(std::string_view(in_pending_).substr(0, 2));
+                in_pending_.erase(0, 2);
+                in_ctrl_str_state_ = InputCtrlStringState::Body;
+                in_ctrl_str_since_ms_ = monotonic_ms();
+                continue;
+            }
+
             // Handle double-ESC + CSI/SS3 (rxvt / PuTTY Alt+Arrow `\x1b\x1b[D` or `\x1b\x1bOD`)
             if (b1 == '\x1b') {
                 if (in_pending_.size() == 2 && !timeout_expired) {
@@ -556,7 +660,7 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
                     ++end_idx;
                 }
                 if (end_idx >= in_pending_.size()) {
-                    if (!timeout_expired && in_pending_.size() < 16) {
+                    if (!timeout_expired && in_pending_.size() < 256) {
                         if (esc_pending_since_ms_ == 0) esc_pending_since_ms_ = monotonic_ms();
                         break;
                     }
@@ -601,29 +705,133 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
 
                 const char final_c = seq.back();
                 const std::string_view params(seq.data() + 2, seq.size() - 3);
-                const std::uint8_t csi_mods = parse_csi_cursor_mods(params);
+                const bool has_priv_prefix =
+                    !params.empty() &&
+                    (params.front() == '?' || params.front() == '>' || params.front() == '<' || params.front() == '=');
+                const ParsedCsiModEvent csi_me = parse_csi_cursor_mod_event(params);
 
-                if (final_c == 'A') { feed_ime_key(KeyEvent::special(KeyCode::Up, csi_mods), seq); continue; }
-                if (final_c == 'B') { feed_ime_key(KeyEvent::special(KeyCode::Down, csi_mods), seq); continue; }
-                if (final_c == 'C') { feed_ime_key(KeyEvent::special(KeyCode::Right, csi_mods), seq); continue; }
-                if (final_c == 'D') { feed_ime_key(KeyEvent::special(KeyCode::Left, csi_mods), seq); continue; }
-                if (final_c == 'H') { feed_ime_key(KeyEvent::special(KeyCode::Home, csi_mods), seq); continue; }
-                if (final_c == 'F') { feed_ime_key(KeyEvent::special(KeyCode::End, csi_mods), seq); continue; }
-
-                // CSI-u (`\x1b[<cp>;<mod>u`) keyboard protocol (e.g. Ctrl+1..9 `\x1b[49;5u`, Ctrl+Space `\x1b[32;5u`)
-                if (final_c == 'u') {
-                    const auto semi = params.find(';');
-                    if (semi != std::string_view::npos) {
-                        const long cp = std::strtol(std::string(params.substr(0, semi)).c_str(), nullptr, 10);
-                        const long mp = std::strtol(std::string(params.substr(semi + 1)).c_str(), nullptr, 10);
-                        if (cp >= 0x20 && cp <= 0x7E && mp >= 1 && mp <= 16) {
-                            feed_ime_key(KeyEvent::ascii(static_cast<char>(cp), decode_xterm_mod_param(static_cast<int>(mp))), seq);
-                            continue;
+                if (!has_priv_prefix &&
+                    (final_c == 'A' || final_c == 'B' || final_c == 'C' ||
+                     final_c == 'D' || final_c == 'H' || final_c == 'F')) {
+                    if (csi_me.event_type == 3) { // Kitty KeyRelease
+                        if (session_.state() != SessionState::Composing && session_.state() != SessionState::TempEnglish) {
+                            queue_to_child(seq);
                         }
+                        continue;
+                    }
+                    if (csi_me.has_hyper_or_meta) {
+                        if (session_.state() == SessionState::Composing || session_.state() == SessionState::TempEnglish) {
+                            session_.reset_composition();
+                            status_bar_dirty_ = true;
+                        }
+                        queue_to_child(seq);
+                        continue;
+                    }
+                    KeyCode kc = KeyCode::Up;
+                    if (final_c == 'B') kc = KeyCode::Down;
+                    else if (final_c == 'C') kc = KeyCode::Right;
+                    else if (final_c == 'D') kc = KeyCode::Left;
+                    else if (final_c == 'H') kc = KeyCode::Home;
+                    else if (final_c == 'F') kc = KeyCode::End;
+                    feed_ime_key(KeyEvent::special(kc, csi_me.mods), seq);
+                    continue;
+                }
+
+                // Full Kitty Keyboard Protocol (`CSI <cp>[:<shifted_cp>[:<base>]][;<mod>[:<ev>]]u`, e.g. fish 4.x `\x1b[=5u`)
+                // Note: `!has_priv_prefix` ensures terminal query replies like `\x1b[?0u` pass straight through to fish!
+                if (final_c == 'u' && !has_priv_prefix && !params.empty() &&
+                    params.front() >= '0' && params.front() <= '9') {
+                    const auto semi1 = params.find(';');
+                    const std::string_view key_field = (semi1 == std::string_view::npos) ? params : params.substr(0, semi1);
+                    std::string_view mod_field{};
+                    if (semi1 != std::string_view::npos) {
+                        const std::string_view after1 = params.substr(semi1 + 1);
+                        const auto semi2 = after1.find(';');
+                        mod_field = (semi2 == std::string_view::npos) ? after1 : after1.substr(0, semi2);
+                    }
+
+                    const auto c1 = key_field.find(':');
+                    const std::string_view base_s = (c1 == std::string_view::npos) ? key_field : key_field.substr(0, c1);
+                    std::string_view shifted_s{};
+                    if (c1 != std::string_view::npos) {
+                        const std::string_view after_c1 = key_field.substr(c1 + 1);
+                        const auto c2 = after_c1.find(':');
+                        shifted_s = (c2 == std::string_view::npos) ? after_c1 : after_c1.substr(0, c2);
+                    }
+
+                    const long base_cp = std::strtol(std::string(base_s).c_str(), nullptr, 10);
+                    const long shifted_cp = shifted_s.empty() ? 0L : std::strtol(std::string(shifted_s).c_str(), nullptr, 10);
+                    const ParsedCsiModEvent me = decode_csi_mod_field(mod_field);
+
+                    if (me.event_type == 3) {
+                        // Ignore Kitty KeyRelease events inside IME (forward to child only when not composing)
+                        if (session_.state() != SessionState::Composing && session_.state() != SessionState::TempEnglish) {
+                            queue_to_child(seq);
+                        }
+                        continue;
+                    }
+                    if (base_cp >= 57441 && base_cp <= 57454) {
+                        // Standalone modifier key press (Shift/Ctrl/Alt/Super/CapsLock/NumLock): pass through without resetting preedit
+                        queue_to_child(seq);
+                        continue;
+                    }
+                    if (me.has_hyper_or_meta) {
+                        if (session_.state() == SessionState::Composing || session_.state() == SessionState::TempEnglish) {
+                            session_.reset_composition();
+                            status_bar_dirty_ = true;
+                        }
+                        queue_to_child(seq);
+                        continue;
+                    }
+
+                    if (base_cp == 27) { feed_ime_key(KeyEvent::special(KeyCode::Escape, me.mods), seq); continue; }
+                    if (base_cp == 13 || base_cp == 57414) { feed_ime_key(KeyEvent::special(KeyCode::Enter, me.mods), seq); continue; }
+                    if (base_cp == 9) { feed_ime_key(KeyEvent::special(KeyCode::Tab, me.mods), seq); continue; }
+                    if (base_cp == 127 || base_cp == 8) { feed_ime_key(KeyEvent::special(KeyCode::Backspace, me.mods), seq); continue; }
+
+                    long mapped_ascii = 0;
+                    if (base_cp >= 0x20 && base_cp <= 0x7E) mapped_ascii = base_cp;
+                    else if (base_cp >= 57399 && base_cp <= 57408) mapped_ascii = '0' + (base_cp - 57399);
+                    else if (base_cp == 57409) mapped_ascii = '.';
+                    else if (base_cp == 57410) mapped_ascii = '/';
+                    else if (base_cp == 57411) mapped_ascii = '*';
+                    else if (base_cp == 57412) mapped_ascii = '-';
+                    else if (base_cp == 57413) mapped_ascii = '+';
+                    else if (base_cp == 57415) mapped_ascii = '=';
+
+                    if (mapped_ascii >= 0x20 && mapped_ascii <= 0x7E) {
+                        const bool has_non_shift_mod = ((me.mods & (kModCtrl | kModAlt | kModSuper)) != 0);
+                        if (!has_non_shift_mod) {
+                            const bool shift_held = ((me.mods & kModShift) != 0);
+                            char eff = static_cast<char>(mapped_ascii);
+                            if (shift_held && shifted_cp >= 0x20 && shifted_cp <= 0x7E) {
+                                eff = static_cast<char>(shifted_cp);
+                            } else if (eff >= 'a' && eff <= 'z' && (shift_held != me.caps_lock)) {
+                                eff = static_cast<char>(eff - 'a' + 'A');
+                            }
+                            feed_ime_key(KeyEvent::ascii(eff, kModNone), seq);
+                        } else {
+                            feed_ime_key(KeyEvent::ascii(static_cast<char>(mapped_ascii), me.mods), seq);
+                        }
+                        continue;
                     }
                 }
 
-                if (final_c == '~') {
+                if (final_c == '~' && !has_priv_prefix) {
+                    if (csi_me.event_type == 3) {
+                        if (session_.state() != SessionState::Composing && session_.state() != SessionState::TempEnglish) {
+                            queue_to_child(seq);
+                        }
+                        continue;
+                    }
+                    if (csi_me.has_hyper_or_meta) {
+                        if (session_.state() == SessionState::Composing || session_.state() == SessionState::TempEnglish) {
+                            session_.reset_composition();
+                            status_bar_dirty_ = true;
+                        }
+                        queue_to_child(seq);
+                        continue;
+                    }
                     const auto semi = params.find(';');
                     const std::string_view first_p = (semi == std::string_view::npos) ? params : params.substr(0, semi);
                     // Xterm modifyOtherKeys (`\x1b[27;<mod>;<cp>~`)
@@ -631,19 +839,26 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
                         const std::string_view rest = params.substr(semi + 1);
                         const auto semi2 = rest.find(';');
                         if (semi2 != std::string_view::npos) {
-                            const long mp = std::strtol(std::string(rest.substr(0, semi2)).c_str(), nullptr, 10);
+                            const ParsedCsiModEvent mke = decode_csi_mod_field(rest.substr(0, semi2));
                             const long cp = std::strtol(std::string(rest.substr(semi2 + 1)).c_str(), nullptr, 10);
-                            if (cp >= 0x20 && cp <= 0x7E && mp >= 1 && mp <= 16) {
-                                feed_ime_key(KeyEvent::ascii(static_cast<char>(cp), decode_xterm_mod_param(static_cast<int>(mp))), seq);
+                            if (mke.event_type == 3) { continue; }
+                            if (cp == 27) { feed_ime_key(KeyEvent::special(KeyCode::Escape, mke.mods), seq); continue; }
+                            if (cp == 13) { feed_ime_key(KeyEvent::special(KeyCode::Enter, mke.mods), seq); continue; }
+                            if (cp == 9) { feed_ime_key(KeyEvent::special(KeyCode::Tab, mke.mods), seq); continue; }
+                            if (cp == 127 || cp == 8) { feed_ime_key(KeyEvent::special(KeyCode::Backspace, mke.mods), seq); continue; }
+                            if (cp >= 0x20 && cp <= 0x7E && !mke.has_hyper_or_meta) {
+                                const bool has_non_shift = ((mke.mods & (kModCtrl | kModAlt | kModSuper)) != 0);
+                                const std::uint8_t eff_mods = has_non_shift ? mke.mods : static_cast<std::uint8_t>(kModNone);
+                                feed_ime_key(KeyEvent::ascii(static_cast<char>(cp), eff_mods), seq);
                                 continue;
                             }
                         }
                     }
-                    if (first_p == "5") { feed_ime_key(KeyEvent::special(KeyCode::PageUp, csi_mods), seq); continue; }
-                    if (first_p == "6") { feed_ime_key(KeyEvent::special(KeyCode::PageDown, csi_mods), seq); continue; }
-                    if (first_p == "3") { feed_ime_key(KeyEvent::special(KeyCode::Delete, csi_mods), seq); continue; }
-                    if (first_p == "1" || first_p == "7") { feed_ime_key(KeyEvent::special(KeyCode::Home, csi_mods), seq); continue; }
-                    if (first_p == "4" || first_p == "8") { feed_ime_key(KeyEvent::special(KeyCode::End, csi_mods), seq); continue; }
+                    if (first_p == "5") { feed_ime_key(KeyEvent::special(KeyCode::PageUp, csi_me.mods), seq); continue; }
+                    if (first_p == "6") { feed_ime_key(KeyEvent::special(KeyCode::PageDown, csi_me.mods), seq); continue; }
+                    if (first_p == "3") { feed_ime_key(KeyEvent::special(KeyCode::Delete, csi_me.mods), seq); continue; }
+                    if (first_p == "1" || first_p == "7") { feed_ime_key(KeyEvent::special(KeyCode::Home, csi_me.mods), seq); continue; }
+                    if (first_p == "4" || first_p == "8") { feed_ime_key(KeyEvent::special(KeyCode::End, csi_me.mods), seq); continue; }
                 }
                 // Unrecognized CSI sequence — forward untouched
                 queue_to_child(seq);
@@ -924,6 +1139,9 @@ int PtyShell::run(const PtyShellOptions& opts) {
         if (esc_pending_since_ms_ != 0) {
             const std::int64_t elapsed = monotonic_ms() - esc_pending_since_ms_;
             timeout_ms = static_cast<int>(std::max<std::int64_t>(0, 25 - elapsed));
+        } else if (in_ctrl_str_state_ != InputCtrlStringState::None && in_ctrl_str_since_ms_ != 0) {
+            const std::int64_t elapsed = monotonic_ms() - in_ctrl_str_since_ms_;
+            timeout_ms = static_cast<int>(std::max<std::int64_t>(0, 500 - elapsed));
         } else if (user_dict_.is_dirty()) {
             timeout_ms = 500;
         }
@@ -1004,6 +1222,7 @@ int PtyShell::run(const PtyShellOptions& opts) {
                 // Raw ASCII burst paste detector: if IdleChinese, no pending ESC, and all bytes are safe printable/newline burst bytes,
                 // pass burst straight through untouched so pasting URLs/code over SSH never triggers Chinese conversion!
                 if (in_pending_.empty() && !in_bracketed_paste_ &&
+                    in_ctrl_str_state_ == InputCtrlStringState::None &&
                     session_.state() == SessionState::IdleChinese &&
                     is_safe_burst_paste_chunk(chunk)) {
                     if (chunk.back() >= '0' && chunk.back() <= '9') {
@@ -1023,22 +1242,38 @@ int PtyShell::run(const PtyShellOptions& opts) {
                     process_input_bytes(/*timeout_expired=*/true);
                 }
             }
-        } else if (esc_pending_since_ms_ != 0 && (monotonic_ms() - esc_pending_since_ms_) >= 25) {
-            process_input_bytes(/*timeout_expired=*/true);
+        } else {
+            if (esc_pending_since_ms_ != 0 && (monotonic_ms() - esc_pending_since_ms_) >= 25) {
+                process_input_bytes(/*timeout_expired=*/true);
+            }
+            if (in_ctrl_str_state_ != InputCtrlStringState::None &&
+                in_ctrl_str_since_ms_ != 0 &&
+                (monotonic_ms() - in_ctrl_str_since_ms_) >= 500) {
+                in_ctrl_str_state_ = InputCtrlStringState::None;
+                in_ctrl_str_since_ms_ = 0;
+            }
         }
 
         (void)user_dict_.flush_if_due(monotonic_ms(), 3000);
     }
 
     // Restore outer terminal state cleanly (SIGPIPE is ignored so broken pipe never aborts cleanup!)
+    std::string kitty_kbd_reset;
+    if (child_pushed_kitty_kbd_) kitty_kbd_reset.append("\x1b[<u");
+    if (child_set_kitty_kbd_) kitty_kbd_reset.append("\x1b[=0u");
+
     if (reserve_row_) {
         const std::string cleanup =
+            kitty_kbd_reset +
             "\x1b" "7\x1b[?6l\x1b[" + std::to_string(real_rows_) + ";1H\x1b[0m\x1b[2K\x1b[1;" +
             std::to_string(real_rows_) + "r\x1b" "8\x1b[?7h\x1b[?25h\x1b[?2004l";
         (void)::write(out_fd, cleanup.data(), cleanup.size());
-    } else if (outer_is_tty) {
-        constexpr std::string_view kCleanup = "\x1b[?2004l";
-        (void)::write(out_fd, kCleanup.data(), kCleanup.size());
+    } else if (outer_is_tty || !kitty_kbd_reset.empty()) {
+        std::string cleanup = kitty_kbd_reset;
+        if (outer_is_tty) cleanup.append("\x1b[?2004l");
+        if (!cleanup.empty()) {
+            (void)::write(out_fd, cleanup.data(), cleanup.size());
+        }
     }
 
     if (outer_is_tty) {
