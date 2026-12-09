@@ -2,10 +2,35 @@
 #include "core/platform_nosudo.hpp"
 
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
+
+namespace {
+
+void remove_dir_recursive(const std::string& path) noexcept {
+    DIR* d = ::opendir(path.c_str());
+    if (d != nullptr) {
+        while (const dirent* e = ::readdir(d)) {
+            if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
+            const std::string child = path + "/" + e->d_name;
+            struct stat st{};
+            if (::lstat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                remove_dir_recursive(child);
+            } else {
+                (void)::unlink(child.c_str());
+            }
+        }
+        ::closedir(d);
+    }
+    (void)::rmdir(path.c_str());
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     // Isolate XDG directories inside /tmp so tests never touch user's real $HOME and work inside sandboxes
@@ -67,5 +92,6 @@ int main(int argc, char** argv) {
               << total_dt << " ms total)\n"
               << "========================================\n";
 
+    remove_dir_recursive(test_root);
     return (failed == 0) ? 0 : 1;
 }

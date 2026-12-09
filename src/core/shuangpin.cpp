@@ -218,18 +218,19 @@ static_assert(verify_compiled_tables(), "Xiaohe Shuangpin table invariant check 
             out.push_back(static_cast<char>(b - 'A' + 'a'));
         } else if (b >= 'a' && b <= 'z') {
             out.push_back(static_cast<char>(b));
-        } else if (b == 0xC3u && i + 1 < raw.size()) {
+        } else if (b == 0xC3u) {
+            if (i + 1 >= raw.size()) return {};
             // UTF-8 'ü' (C3 BC) or 'Ü' (C3 9C)
             const auto b1 = static_cast<std::uint8_t>(raw[i + 1]);
-            if (b1 == 0xBCu || b1 == 0x9Cu) {
-                out.push_back('v');
-                ++i;
-            }
+            if (b1 != 0xBCu && b1 != 0x9Cu) return {};
+            out.push_back('v');
+            ++i;
         } else if (b == ':') {
             // u: notation -> v
-            if (!out.empty() && out.back() == 'u') {
-                out.back() = 'v';
-            }
+            if (out.empty() || out.back() != 'u') return {};
+            out.back() = 'v';
+        } else {
+            return {};
         }
     }
 
@@ -262,7 +263,15 @@ std::size_t ShuangpinTable::syllable_count() noexcept {
 }
 
 const SyllableInfo& ShuangpinTable::syllable_info(SyllableId id) noexcept {
-    assert(id < kTables.infos.size());
+    static constexpr SyllableInfo kInvalidInfo{
+        .id = kInvalidSyllable,
+        .pinyin = {},
+        .flypy_key = {'\0', '\0'},
+        .initial_key = '\0',
+    };
+    if (id >= kTables.infos.size()) {
+        return kInvalidInfo;
+    }
     return kTables.infos[id];
 }
 
@@ -330,6 +339,7 @@ std::uint64_t ShuangpinTable::pack_syllable_initials(std::span<const SyllableId>
     std::uint64_t key = (static_cast<std::uint64_t>(syllables.size()) << 60);
     for (std::size_t i = 0; i < syllables.size(); ++i) {
         const char ini = syllable_info(syllables[i]).initial_key;
+        if (ini < 'a' || ini > 'z') return 0;
         const std::uint64_t v = static_cast<std::uint64_t>(ini - 'a' + 1);
         key |= (v << (55 - i * 5));
     }
@@ -342,59 +352,79 @@ RawOffsetLattice ShuangpinTable::build_lattice(std::string_view raw_code) {
     lat.start_pos = skip_apostrophes(raw_code, 0);
     lat.edges_from.resize(raw_code.size() + 1);
 
+    auto lower_alpha = [](char c) noexcept -> char {
+        if (c >= 'A' && c <= 'Z') return static_cast<char>(c - 'A' + 'a');
+        return c;
+    };
+
     lat.stripped_letters.reserve(raw_code.size());
-    std::size_t explicit_single_segments = 0;
-    for (std::size_t i = 0; i < raw_code.size(); ++i) {
-        char c = raw_code[i];
-        if (c == '\'') continue;
+    bool saw_internal_apostrophe = false;
+    bool has_multi_letter_apostrophe_segment = false;
+    std::size_t cur_seg_len = 0;
+    for (std::size_t i = lat.start_pos; i < raw_code.size(); ++i) {
+        const char raw_c = raw_code[i];
+        if (raw_c == '\'') {
+            if (cur_seg_len >= 2) {
+                has_multi_letter_apostrophe_segment = true;
+            }
+            if (cur_seg_len > 0 && skip_apostrophes(raw_code, i + 1) < raw_code.size()) {
+                saw_internal_apostrophe = true;
+            }
+            cur_seg_len = 0;
+            continue;
+        }
+        const char c = lower_alpha(raw_c);
         if (c >= 'a' && c <= 'z') {
             lat.stripped_letters.push_back(c);
-            const bool prev_sep = (i == 0 || raw_code[i - 1] == '\'');
-            const bool next_sep = (i + 1 < raw_code.size() && raw_code[i + 1] == '\'');
-            if (prev_sep && next_sep) {
-                ++explicit_single_segments;
-            }
+            ++cur_seg_len;
+        } else {
+            cur_seg_len = 0;
         }
     }
-    lat.whole_word_abbrev_key = pack_abbrev_key(lat.stripped_letters);
+    if (saw_internal_apostrophe && cur_seg_len >= 2) {
+        has_multi_letter_apostrophe_segment = true;
+    }
 
-    // Cap internal 1-key prefix expansion when user typed 3+ apostrophe-separated initials (e.g. x'h'u'p),
-    // which is handled directly in O(log M) via whole_word_abbrev_key without Cartesian blowup!
-    const bool allow_mid_apostrophe_abbrev = (explicit_single_segments <= 2);
+    if (!(saw_internal_apostrophe && has_multi_letter_apostrophe_segment)) {
+        lat.whole_word_abbrev_key = pack_abbrev_key(lat.stripped_letters);
+    }
 
     for (std::size_t i = lat.start_pos; i < raw_code.size(); ++i) {
-        const char c1 = raw_code[i];
+        const char c1 = lower_alpha(raw_code[i]);
         if (c1 < 'a' || c1 > 'z') continue;
 
-        // 1. Standard 2-key Shuangpin edge (when next char is also 'a'..'z', not split by '\'')
+        // 1. Standard 2-key Shuangpin edge (when next char is also alphabetic, not split by '\'')
         bool has_2key = false;
-        if (i + 1 < raw_code.size() && raw_code[i + 1] >= 'a' && raw_code[i + 1] <= 'z') {
-            const auto syls = decode_pair(c1, raw_code[i + 1]);
-            if (!syls.empty()) {
-                has_2key = true;
-                const std::size_t end_pos = skip_apostrophes(raw_code, i + 2);
-                for (SyllableId sid : syls) {
-                    lat.edges_from[i].push_back(LatticeEdge{
-                        .begin_pos = i,
-                        .end_pos = end_pos,
-                        .syllable_id = sid,
-                        .initial_key = '\0',
-                        .is_abbrev = false,
-                    });
+        if (i + 1 < raw_code.size()) {
+            const char c2 = lower_alpha(raw_code[i + 1]);
+            if (c2 >= 'a' && c2 <= 'z') {
+                const auto syls = decode_pair(c1, c2);
+                if (!syls.empty()) {
+                    has_2key = true;
+                    const std::size_t end_pos = skip_apostrophes(raw_code, i + 2);
+                    for (SyllableId sid : syls) {
+                        lat.edges_from[i].push_back(LatticeEdge{
+                            .begin_pos = i,
+                            .end_pos = end_pos,
+                            .syllable_id = sid,
+                            .initial_key = '\0',
+                            .is_abbrev = false,
+                        });
+                    }
                 }
             }
         }
 
         // 2. 1-key initial prefix edge:
         //    - Trailing incomplete single letter at end of input (e.g. "x" or "xnh")
-        //    - Explicit apostrophe after single letter (e.g. "x'he"), up to cap
+        //    - Explicit apostrophe after single letter (e.g. "x'he", "x'h'u'pb", "w'm'd'j")
         //    - Invalid 2-key pair fallback at current cursor `start_pos` so single-char candidates always appear
         const std::size_t after_one = skip_apostrophes(raw_code, i + 1);
         const bool is_trailing_single = (after_one == raw_code.size());
         const bool has_explicit_sep = (i + 1 < raw_code.size() && raw_code[i + 1] == '\'');
         const bool invalid_pair_at_start = (i == lat.start_pos && !has_2key);
 
-        if (is_trailing_single || (has_explicit_sep && allow_mid_apostrophe_abbrev) || invalid_pair_at_start) {
+        if (is_trailing_single || has_explicit_sep || invalid_pair_at_start) {
             if (!syllables_for_initial_key(c1).empty()) {
                 lat.edges_from[i].push_back(LatticeEdge{
                     .begin_pos = i,

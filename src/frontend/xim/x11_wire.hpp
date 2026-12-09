@@ -7,10 +7,12 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace flypy {
@@ -35,6 +37,7 @@ inline constexpr std::uint8_t kX11EventKeyPress = 2;
 inline constexpr std::uint8_t kX11EventKeyRelease = 3;
 inline constexpr std::uint8_t kX11EventExpose = 12;
 inline constexpr std::uint8_t kX11EventDestroyNotify = 17;
+inline constexpr std::uint8_t kX11EventConfigureNotify = 22;
 inline constexpr std::uint8_t kX11EventPropertyNotify = 28;
 inline constexpr std::uint8_t kX11EventSelectionClear = 29;
 inline constexpr std::uint8_t kX11EventSelectionRequest = 30;
@@ -107,6 +110,12 @@ public:
     [[nodiscard]] std::uint8_t root_depth() const noexcept { return root_depth_; }
     [[nodiscard]] int screen_width() const noexcept { return screen_width_; }
     [[nodiscard]] int screen_height() const noexcept { return screen_height_; }
+    void set_screen_size(int width, int height) noexcept {
+        if (width > 0 && height > 0) {
+            screen_width_ = width;
+            screen_height_ = height;
+        }
+    }
     [[nodiscard]] const X11PixelFormatSpec& pixel_format() const noexcept { return pixel_format_; }
     [[nodiscard]] std::uint16_t numlock_mask() const noexcept { return numlock_mask_; }
 
@@ -167,12 +176,12 @@ public:
 private:
     [[nodiscard]] bool write_all(const void* buf, std::size_t len) noexcept;
     [[nodiscard]] bool read_exact(void* buf, std::size_t len) noexcept;
-    [[nodiscard]] std::uint16_t send_request(std::span<const std::uint8_t> req_bytes);
+    [[nodiscard]] std::uint64_t send_request(std::span<const std::uint8_t> req_bytes);
     [[nodiscard]] std::expected<std::vector<std::uint8_t>, std::string>
-    wait_for_reply(std::uint16_t expected_seq);
+    wait_for_reply(std::uint64_t expected_seq);
 
     int fd_ = -1;
-    std::uint16_t seq_ = 0;
+    std::uint64_t seq_ = 0;
 
     std::uint32_t resource_id_base_ = 0;
     std::uint32_t resource_id_mask_ = 0;

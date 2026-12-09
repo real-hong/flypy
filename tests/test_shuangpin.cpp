@@ -1,5 +1,6 @@
 #include "test_framework.hpp"
 #include "core/shuangpin.hpp"
+#include "core/utf8.hpp"
 
 #include <algorithm>
 #include <string>
@@ -165,4 +166,130 @@ FLYPY_TEST(Shuangpin, RawOffsetLatticeAndAbbreviationPacking) {
     EXPECT_LT(ShuangpinTable::pack_abbrev_key("ab"), ShuangpinTable::pack_abbrev_key("ac"));
     EXPECT_LT(ShuangpinTable::pack_abbrev_key("xhup"), ShuangpinTable::pack_abbrev_key("xhuq"));
     EXPECT_EQ(ShuangpinTable::format_preedit_code("xnheulpb"), "xn'he'ul'pb");
+}
+
+FLYPY_TEST(Shuangpin, Utf8CodecValidationAndTerminalWidthTruncation) {
+    // 1. Valid ASCII, BMP, Plane-2 ExtB (U+2BAC7 "𫫇"), and genuine 3-byte U+FFFD
+    const std::string valid_mix = "A小鹤𫫇\xEF\xBF\xBD";
+    EXPECT_TRUE(utf8::is_valid(valid_mix));
+    EXPECT_EQ(utf8::codepoint_count(valid_mix), 5u);
+    const auto cps = utf8::to_codepoints(valid_mix);
+    ASSERT_EQ(cps.size(), 5u);
+    EXPECT_EQ(cps[0], U'A');
+    EXPECT_EQ(cps[1], U'小');
+    EXPECT_EQ(cps[2], U'鹤');
+    EXPECT_EQ(cps[3], U'\U0002BAC7');
+    EXPECT_EQ(cps[4], U'\uFFFD');
+
+    // 2. Rejected ill-formed UTF-8: overlongs, UTF-16 surrogates, > U+10FFFF, stray continuation, truncated
+    const std::string_view bad_cases[] = {
+        "\xC0\x80",             // Overlong 2-byte NUL
+        "\xC1\xBF",             // Overlong 2-byte 0x7F
+        "\xE0\x80\x80",         // Overlong 3-byte
+        "\xE0\x9F\xBF",         // Overlong 3-byte 0x7FF
+        "\xF0\x80\x80\x80",     // Overlong 4-byte
+        "\xF0\x8F\xBF\xBF",     // Overlong 4-byte 0xFFFF
+        "\xED\xA0\x80",         // High surrogate U+D800
+        "\xED\xBF\xBF",         // Low surrogate U+DFFF
+        "\xF4\x90\x80\x80",     // Out-of-range U+110000
+        "\xF8\x88\x80\x80\x80", // 5-byte sequence
+        "\x80",                 // Stray continuation byte
+        "\xFF",                 // Invalid 0xFF byte
+        "\xE4\xB8",             // Truncated 3-byte Hanzi
+    };
+    for (std::string_view bad : bad_cases) {
+        EXPECT_FALSE(utf8::is_valid(bad));
+    }
+
+    // Truncated multi-byte sequence followed by ASCII 'a' must NOT swallow 'a'
+    std::string_view trunc_plus_a = "\xE4\xB8" "a";
+    EXPECT_EQ(utf8::decode_next(trunc_plus_a), U'\uFFFD');
+    while (!trunc_plus_a.empty() && trunc_plus_a.front() != 'a') {
+        EXPECT_EQ(utf8::decode_next(trunc_plus_a), U'\uFFFD');
+    }
+    ASSERT_EQ(trunc_plus_a, "a");
+    EXPECT_EQ(utf8::decode_next(trunc_plus_a), U'a');
+    EXPECT_TRUE(trunc_plus_a.empty());
+
+    // Out-of-range/surrogate encode clamping to U+FFFD
+    EXPECT_EQ(utf8::encode_one(0xD800u), "\xEF\xBF\xBD");
+    EXPECT_EQ(utf8::encode_one(0x110000u), "\xEF\xBF\xBD");
+
+    // 3. Terminal display column widths & codepoint-safe truncation
+    EXPECT_EQ(utf8::char_display_width(U'\n'), 0);
+    EXPECT_EQ(utf8::char_display_width(U'x'), 1);
+    EXPECT_EQ(utf8::char_display_width(U'鹤'), 2);
+    EXPECT_EQ(utf8::char_display_width(U'\U0002BAC7'), 2);
+    EXPECT_EQ(utf8::char_display_width(U'\u2014'), 2); // '—' East-Asian ambiguous punctuation
+
+    const std::string status = "A小鹤𫫇"; // widths: 1 + 2 + 2 + 2 = 7
+    EXPECT_EQ(utf8::display_width(status), 7);
+    // Odd max_cols = 4 before 2-col '鹤': must stop at "A小" (width 3) without splitting '鹤'
+    const std::string_view t4 = utf8::truncate_to_cols(status, 4);
+    EXPECT_EQ(t4, "A小");
+    EXPECT_TRUE(utf8::is_valid(t4));
+    EXPECT_LE(utf8::display_width(t4), 4);
+    EXPECT_TRUE(utf8::truncate_to_cols(status, 0).empty());
+}
+
+FLYPY_TEST(Shuangpin, PinyinNormalizationMultiApostropheLatticeAndBounds) {
+    // Uppercase, colon u:, UTF-8 Ü, and nasal interjections
+    EXPECT_EQ(encode_str("SHUANG"), "ul");
+    EXPECT_EQ(encode_str("LÜE"), "lt");
+    EXPECT_EQ(encode_str("lu:e"), "lt");
+    EXPECT_EQ(encode_str("nu:"), "nv");
+    EXPECT_EQ(encode_str("r"), "er");
+    EXPECT_EQ(encode_str("n"), "en");
+    EXPECT_EQ(encode_str("ng"), "eg");
+    EXPECT_EQ(encode_str("m"), "mu");
+    EXPECT_EQ(encode_str("hm"), "hf");
+    EXPECT_EQ(encode_str("hng"), "hg");
+
+    // Multi-syllable apostrophes, stray colons, digits, or non-ü UTF-8 MUST be rejected (M3)
+    EXPECT_FALSE(ShuangpinTable::encode_pinyin("xi'an").has_value());
+    EXPECT_FALSE(ShuangpinTable::encode_pinyin(":a").has_value());
+    EXPECT_FALSE(ShuangpinTable::encode_pinyin("shuang1").has_value());
+    EXPECT_FALSE(ShuangpinTable::encode_pinyin("\xC3\xA0").has_value());
+    EXPECT_FALSE(ShuangpinTable::encode_pinyin("小鹤").has_value());
+
+    // Out-of-bounds SyllableId safe fallback without crash in Release/Debug (H3)
+    const auto& inv = ShuangpinTable::syllable_info(9999);
+    EXPECT_EQ(inv.id, kInvalidSyllable);
+    EXPECT_TRUE(inv.pinyin.empty());
+
+    // pack_abbrev_key & pack_syllable_initials boundary checks
+    EXPECT_EQ(ShuangpinTable::pack_abbrev_key(""), 0ULL);
+    EXPECT_EQ(ShuangpinTable::pack_abbrev_key("x"), 0ULL);
+    EXPECT_NE(ShuangpinTable::pack_abbrev_key("abcdefgh"), 0ULL);  // Max length 8
+    EXPECT_EQ(ShuangpinTable::pack_abbrev_key("abcdefghi"), 0ULL); // Length 9 -> rejected
+    EXPECT_EQ(ShuangpinTable::pack_abbrev_key("ab1"), 0ULL);
+    EXPECT_EQ(ShuangpinTable::pack_abbrev_key("XHUP"), ShuangpinTable::pack_abbrev_key("xhup"));
+
+    const SyllableId syls4[] = {
+        ShuangpinTable::find_syllable("xiao"),
+        ShuangpinTable::find_syllable("he"),
+        ShuangpinTable::find_syllable("shuang"),
+        ShuangpinTable::find_syllable("pin"),
+    };
+    EXPECT_EQ(ShuangpinTable::pack_syllable_initials(syls4), ShuangpinTable::pack_abbrev_key("xhup"));
+
+    // Lattice edge cases: explicit 2-key segments suppress false 4-char whole_word_abbrev_key (M2)
+    const auto lat_2seg = ShuangpinTable::build_lattice("xn'he");
+    EXPECT_EQ(lat_2seg.whole_word_abbrev_key, 0ULL);
+
+    // 3+ single-initial segments remain connected in the DAG (M2)
+    const auto lat_mixed = ShuangpinTable::build_lattice("x'h'u'pb");
+    EXPECT_FALSE(lat_mixed.edges_from[0].empty());
+    EXPECT_FALSE(lat_mixed.edges_from[2].empty());
+    EXPECT_FALSE(lat_mixed.edges_from[4].empty());
+    EXPECT_FALSE(lat_mixed.edges_from[6].empty());
+    EXPECT_EQ(lat_mixed.whole_word_abbrev_key, 0ULL);
+
+    const auto lat_all_apos = ShuangpinTable::build_lattice("'''");
+    EXPECT_EQ(lat_all_apos.start_pos, 3u);
+    EXPECT_EQ(lat_all_apos.whole_word_abbrev_key, 0ULL);
+
+    const auto lat_upper = ShuangpinTable::build_lattice("XNHE");
+    EXPECT_FALSE(lat_upper.edges_from[0].empty());
+    EXPECT_FALSE(lat_upper.edges_from[2].empty());
 }

@@ -77,7 +77,7 @@ bool FontEngine::load_embedded_fallback(std::span<const std::byte> ff16_bytes) {
 }
 
 bool FontEngine::parse_sfnt_face(std::size_t face_offset) {
-    if (face_offset + 12 > ttf_bytes_.size()) return false;
+    if (face_offset > ttf_bytes_.size() || ttf_bytes_.size() - face_offset < 12) return false;
     const auto* base = ttf_bytes_.data() + face_offset;
     const std::uint32_t sfnt = read_be<std::uint32_t>(base);
     // Accept TrueType 0x00010000 or 'true' (0x74727565); explicitly skip 'OTTO' CFF/CFF2!
@@ -86,17 +86,18 @@ bool FontEngine::parse_sfnt_face(std::size_t face_offset) {
     }
 
     const std::uint16_t num_tables = read_be<std::uint16_t>(base + 4);
-    if (face_offset + 12 + static_cast<std::size_t>(num_tables) * 16 > ttf_bytes_.size()) {
+    if (static_cast<std::uint64_t>(face_offset) + 12ULL + static_cast<std::uint64_t>(num_tables) * 16ULL >
+        ttf_bytes_.size()) {
         return false;
     }
 
     std::uint32_t off_head = 0, len_head = 0;
     std::uint32_t off_hhea = 0, len_hhea = 0;
     std::uint32_t off_maxp = 0, len_maxp = 0;
-    off_cmap_ = len_cmap_ = 0;
-    off_hmtx_ = len_hmtx_ = 0;
-    off_loca_ = len_loca_ = 0;
-    off_glyf_ = len_glyf_ = 0;
+    std::uint32_t loc_off_cmap = 0, loc_len_cmap = 0;
+    std::uint32_t loc_off_hmtx = 0, loc_len_hmtx = 0;
+    std::uint32_t loc_off_loca = 0, loc_len_loca = 0;
+    std::uint32_t loc_off_glyf = 0, loc_len_glyf = 0;
 
     // Note: In both .ttf and .ttc, TableRecord offsets are ALWAYS relative to file byte 0!
     for (std::uint16_t i = 0; i < num_tables; ++i) {
@@ -111,45 +112,45 @@ bool FontEngine::parse_sfnt_face(std::size_t face_offset) {
             case 0x68656164u: off_head = off; len_head = len; break; // 'head'
             case 0x68686561u: off_hhea = off; len_hhea = len; break; // 'hhea'
             case 0x6D617870u: off_maxp = off; len_maxp = len; break; // 'maxp'
-            case 0x636D6170u: off_cmap_ = off; len_cmap_ = len; break; // 'cmap'
-            case 0x686D7478u: off_hmtx_ = off; len_hmtx_ = len; break; // 'hmtx'
-            case 0x6C6F6361u: off_loca_ = off; len_loca_ = len; break; // 'loca'
-            case 0x676C7966u: off_glyf_ = off; len_glyf_ = len; break; // 'glyf'
+            case 0x636D6170u: loc_off_cmap = off; loc_len_cmap = len; break; // 'cmap'
+            case 0x686D7478u: loc_off_hmtx = off; loc_len_hmtx = len; break; // 'hmtx'
+            case 0x6C6F6361u: loc_off_loca = off; loc_len_loca = len; break; // 'loca'
+            case 0x676C7966u: loc_off_glyf = off; loc_len_glyf = len; break; // 'glyf'
             default: break;
         }
     }
 
     if (len_head < 54 || len_hhea < 36 || len_maxp < 6 ||
-        len_cmap_ < 4 || len_hmtx_ < 4 || len_loca_ < 2 || len_glyf_ == 0) {
+        loc_len_cmap < 4 || loc_len_hmtx < 4 || loc_len_loca < 2 || loc_len_glyf == 0) {
         return false;
     }
 
-    units_per_em_ = read_be<std::uint16_t>(ttf_bytes_.data() + off_head + 18);
-    index_to_loc_fmt_ = read_be<std::int16_t>(ttf_bytes_.data() + off_head + 50);
-    if (units_per_em_ < 16 || (index_to_loc_fmt_ != 0 && index_to_loc_fmt_ != 1)) {
+    const std::uint16_t loc_units_per_em = read_be<std::uint16_t>(ttf_bytes_.data() + off_head + 18);
+    const std::int16_t loc_index_to_loc_fmt = read_be<std::int16_t>(ttf_bytes_.data() + off_head + 50);
+    if (loc_units_per_em < 16 || (loc_index_to_loc_fmt != 0 && loc_index_to_loc_fmt != 1)) {
         return false;
     }
 
-    ascender_ = read_be<std::int16_t>(ttf_bytes_.data() + off_hhea + 4);
-    descender_ = read_be<std::int16_t>(ttf_bytes_.data() + off_hhea + 6);
-    num_hmetrics_ = read_be<std::uint16_t>(ttf_bytes_.data() + off_hhea + 34);
-    num_glyphs_ = read_be<std::uint16_t>(ttf_bytes_.data() + off_maxp + 4);
-    if (num_glyphs_ == 0 || num_hmetrics_ == 0) {
+    const std::int16_t loc_ascender = read_be<std::int16_t>(ttf_bytes_.data() + off_hhea + 4);
+    const std::int16_t loc_descender = read_be<std::int16_t>(ttf_bytes_.data() + off_hhea + 6);
+    const std::uint16_t loc_num_hmetrics = read_be<std::uint16_t>(ttf_bytes_.data() + off_hhea + 34);
+    const std::uint16_t loc_num_glyphs = read_be<std::uint16_t>(ttf_bytes_.data() + off_maxp + 4);
+    if (loc_num_glyphs == 0 || loc_num_hmetrics == 0) {
         return false;
     }
 
     const std::size_t req_loca =
-        (static_cast<std::size_t>(num_glyphs_) + 1) * (index_to_loc_fmt_ == 0 ? 2u : 4u);
-    if (len_loca_ < req_loca) {
+        (static_cast<std::size_t>(loc_num_glyphs) + 1) * (loc_index_to_loc_fmt == 0 ? 2u : 4u);
+    if (loc_len_loca < req_loca) {
         return false;
     }
 
-    // Locate cmap Format 12 (32-bit Unicode) and Format 4 (BMP Unicode) subtables
-    cmap_fmt12_off_ = 0;
-    cmap_fmt4_off_ = 0;
-    const auto* cmap_base = ttf_bytes_.data() + off_cmap_;
+    // Locate cmap Format 12 (32-bit Unicode) and Format 4 (BMP Unicode) subtables using 64-bit bounds arithmetic
+    std::uint32_t loc_cmap_fmt12_off = 0;
+    std::uint32_t loc_cmap_fmt4_off = 0;
+    const auto* cmap_base = ttf_bytes_.data() + loc_off_cmap;
     const std::uint16_t cmap_num = read_be<std::uint16_t>(cmap_base + 2);
-    if (4 + static_cast<std::size_t>(cmap_num) * 8 > len_cmap_) {
+    if (4ULL + static_cast<std::uint64_t>(cmap_num) * 8ULL > loc_len_cmap) {
         return false;
     }
 
@@ -158,21 +159,46 @@ bool FontEngine::parse_sfnt_face(std::size_t face_offset) {
         const std::uint16_t plat = read_be<std::uint16_t>(er);
         const std::uint16_t enc = read_be<std::uint16_t>(er + 2);
         const std::uint32_t sub_rel = read_be<std::uint32_t>(er + 4);
-        if (sub_rel + 8 > len_cmap_) continue;
+        if (static_cast<std::uint64_t>(sub_rel) + 8ULL > loc_len_cmap) continue;
 
         const bool is_unicode = (plat == 0) || (plat == 3 && (enc == 1 || enc == 10));
         if (!is_unicode) continue;
 
-        const std::uint32_t sub_abs = off_cmap_ + sub_rel;
+        const std::uint64_t sub_abs64 = static_cast<std::uint64_t>(loc_off_cmap) + sub_rel;
+        if (sub_abs64 + 16ULL > ttf_bytes_.size() || sub_abs64 > 0xFFFFFFFFULL) continue;
+        const auto sub_abs = static_cast<std::uint32_t>(sub_abs64);
+
         const std::uint16_t fmt = read_be<std::uint16_t>(ttf_bytes_.data() + sub_abs);
-        if (fmt == 12 && sub_rel + 16 <= len_cmap_) {
-            cmap_fmt12_off_ = sub_abs;
-        } else if (fmt == 4 && sub_rel + 16 <= len_cmap_ && cmap_fmt4_off_ == 0) {
-            cmap_fmt4_off_ = sub_abs;
+        if (fmt == 12 && static_cast<std::uint64_t>(sub_rel) + 16ULL <= loc_len_cmap) {
+            loc_cmap_fmt12_off = sub_abs;
+        } else if (fmt == 4 && static_cast<std::uint64_t>(sub_rel) + 14ULL <= loc_len_cmap &&
+                   loc_cmap_fmt4_off == 0) {
+            loc_cmap_fmt4_off = sub_abs;
         }
     }
 
-    return (cmap_fmt12_off_ != 0 || cmap_fmt4_off_ != 0);
+    if (loc_cmap_fmt12_off == 0 && loc_cmap_fmt4_off == 0) {
+        return false;
+    }
+
+    // Commit validated face atomically so a failed subsequent .ttc face never corrupts an earlier valid face
+    units_per_em_ = loc_units_per_em;
+    ascender_ = loc_ascender;
+    descender_ = loc_descender;
+    index_to_loc_fmt_ = loc_index_to_loc_fmt;
+    num_glyphs_ = loc_num_glyphs;
+    num_hmetrics_ = loc_num_hmetrics;
+    off_cmap_ = loc_off_cmap;
+    len_cmap_ = loc_len_cmap;
+    off_hmtx_ = loc_off_hmtx;
+    len_hmtx_ = loc_len_hmtx;
+    off_loca_ = loc_off_loca;
+    len_loca_ = loc_len_loca;
+    off_glyf_ = loc_off_glyf;
+    len_glyf_ = loc_len_glyf;
+    cmap_fmt12_off_ = loc_cmap_fmt12_off;
+    cmap_fmt4_off_ = loc_cmap_fmt4_off;
+    return true;
 }
 
 bool FontEngine::load_truetype_file(const std::string& path) {
@@ -310,10 +336,11 @@ std::uint32_t FontEngine::lookup_ttf_cmap(char32_t cp) const noexcept {
     const auto ucp = static_cast<std::uint32_t>(cp);
 
     // 1. Prefer Format 12 (full 32-bit Unicode including Plane-2 ExtB)
-    if (cmap_fmt12_off_ != 0 && cmap_fmt12_off_ + 16 <= ttf_bytes_.size()) {
+    if (cmap_fmt12_off_ != 0 && static_cast<std::uint64_t>(cmap_fmt12_off_) + 16ULL <= ttf_bytes_.size()) {
         const auto* sub = ttf_bytes_.data() + cmap_fmt12_off_;
         const std::uint32_t ngroups = read_be<std::uint32_t>(sub + 12);
-        if (cmap_fmt12_off_ + 16 + static_cast<std::size_t>(ngroups) * 12 <= ttf_bytes_.size()) {
+        if (static_cast<std::uint64_t>(cmap_fmt12_off_) + 16ULL + static_cast<std::uint64_t>(ngroups) * 12ULL <=
+            ttf_bytes_.size()) {
             std::uint32_t lo = 0;
             std::uint32_t hi = ngroups;
             while (lo < hi) {
@@ -327,20 +354,21 @@ std::uint32_t FontEngine::lookup_ttf_cmap(char32_t cp) const noexcept {
                     lo = mid + 1;
                 } else {
                     const std::uint32_t start_gid = read_be<std::uint32_t>(g + 8);
-                    const std::uint32_t gid = start_gid + (ucp - start_cp);
-                    return (gid < num_glyphs_) ? gid : 0u;
+                    const std::uint64_t gid = static_cast<std::uint64_t>(start_gid) + (ucp - start_cp);
+                    return (gid < num_glyphs_) ? static_cast<std::uint32_t>(gid) : 0u;
                 }
             }
         }
     }
 
     // 2. Fallback to Format 4 (BMP <= U+FFFF)
-    if (ucp <= 0xFFFFu && cmap_fmt4_off_ != 0 && cmap_fmt4_off_ + 14 <= ttf_bytes_.size()) {
+    if (ucp <= 0xFFFFu && cmap_fmt4_off_ != 0 &&
+        static_cast<std::uint64_t>(cmap_fmt4_off_) + 14ULL <= ttf_bytes_.size()) {
         const auto* sub = ttf_bytes_.data() + cmap_fmt4_off_;
         const std::uint16_t seg_count_x2 = read_be<std::uint16_t>(sub + 6);
         const std::uint16_t seg_count = seg_count_x2 / 2;
-        const std::size_t header_need = 16 + static_cast<std::size_t>(seg_count) * 8;
-        if (seg_count > 0 && cmap_fmt4_off_ + header_need <= ttf_bytes_.size()) {
+        const std::uint64_t header_need = 16ULL + static_cast<std::uint64_t>(seg_count) * 8ULL;
+        if (seg_count > 0 && static_cast<std::uint64_t>(cmap_fmt4_off_) + header_need <= ttf_bytes_.size()) {
             const auto* end_codes = sub + 14;
             const auto* start_codes = end_codes + seg_count_x2 + 2;
             const auto* id_deltas = start_codes + seg_count_x2;
@@ -406,7 +434,9 @@ bool FontEngine::extract_glyph_segments(std::uint32_t glyph_id,
         // Empty contour glyph (e.g. U+0020 space) — valid!
         return true;
     }
-    if (g0 > g1 || g1 > len_glyf_ || off_glyf_ + g1 > ttf_bytes_.size() || (g1 - g0) < 10) {
+    if (g0 > g1 || g1 > len_glyf_ ||
+        static_cast<std::uint64_t>(off_glyf_) + g1 > ttf_bytes_.size() ||
+        (g1 - g0) < 10) {
         return false;
     }
 

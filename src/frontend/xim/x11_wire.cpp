@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -221,7 +223,9 @@ bool X11WireClient::write_all(const void* buf, std::size_t len) noexcept {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 struct pollfd pfd{.fd = fd_, .events = POLLOUT, .revents = 0};
-                (void)::poll(&pfd, 1, 2000);
+                const int pr = ::poll(&pfd, 1, 2000);
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return false;
                 continue;
             }
             return false;
@@ -242,7 +246,11 @@ bool X11WireClient::read_exact(void* buf, std::size_t len) noexcept {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 struct pollfd pfd{.fd = fd_, .events = POLLIN, .revents = 0};
-                if (::poll(&pfd, 1, 3000) <= 0) return false;
+                const int pr = ::poll(&pfd, 1, 3000);
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr <= 0 || ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0)) {
+                    return false;
+                }
                 continue;
             }
             return false;
@@ -266,6 +274,7 @@ X11WireClient::connect_display(std::string_view display_str) {
     int sock = -1;
     if (disp.use_unix_socket) {
         const std::string sun_path = "/tmp/.X11-unix/X" + std::to_string(disp.display_num);
+        // 1. Try filesystem UNIX domain socket (/tmp/.X11-unix/X<N>)
         sock = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (sock >= 0) {
             struct sockaddr_un addr{};
@@ -279,6 +288,22 @@ X11WireClient::connect_display(std::string_view display_str) {
             } else {
                 ::close(sock);
                 sock = -1;
+            }
+        }
+        // 2. Fallback to Linux abstract UNIX domain socket ("\0/tmp/.X11-unix/X<N>") when /tmp is isolated/cleaned
+        if (sock < 0 && sun_path.size() + 1 < sizeof(sockaddr_un::sun_path)) {
+            sock = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (sock >= 0) {
+                struct sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                addr.sun_path[0] = '\0';
+                std::memcpy(addr.sun_path + 1, sun_path.data(), sun_path.size());
+                const auto alen = static_cast<socklen_t>(
+                    offsetof(struct sockaddr_un, sun_path) + 1 + sun_path.size());
+                if (::connect(sock, reinterpret_cast<const struct sockaddr*>(&addr), alen) != 0) {
+                    ::close(sock);
+                    sock = -1;
+                }
             }
         }
     }
@@ -325,6 +350,10 @@ X11WireClient::connect_display(std::string_view display_str) {
 
     if (sock < 0) {
         return std::unexpected("Failed to connect to X11 server socket");
+    }
+    const int fl = ::fcntl(sock, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)::fcntl(sock, F_SETFL, fl | O_NONBLOCK);
     }
     fd_ = sock;
 
@@ -478,9 +507,9 @@ std::uint32_t X11WireClient::allocate_xid() noexcept {
     return resource_id_base_ | ((c << shift) & resource_id_mask_);
 }
 
-std::uint16_t X11WireClient::send_request(std::span<const std::uint8_t> req_bytes) {
+std::uint64_t X11WireClient::send_request(std::span<const std::uint8_t> req_bytes) {
     if (fd_ < 0) return 0;
-    const std::uint16_t cur_seq = ++seq_;
+    const std::uint64_t cur_seq = ++seq_;
     if (!write_all(req_bytes.data(), req_bytes.size())) {
         disconnect();
         return 0;
@@ -489,10 +518,11 @@ std::uint16_t X11WireClient::send_request(std::span<const std::uint8_t> req_byte
 }
 
 std::expected<std::vector<std::uint8_t>, std::string>
-X11WireClient::wait_for_reply(std::uint16_t expected_seq) {
+X11WireClient::wait_for_reply(std::uint64_t expected_seq) {
     if (fd_ < 0 || expected_seq == 0) {
         return std::unexpected("X11 socket disconnected");
     }
+    const auto expected_seq16 = static_cast<std::uint16_t>(expected_seq);
     while (fd_ >= 0) {
         std::array<std::uint8_t, 32> pkt{};
         if (!read_exact(pkt.data(), 32)) {
@@ -511,12 +541,12 @@ X11WireClient::wait_for_reply(std::uint16_t expected_seq) {
                     return std::unexpected("X11 socket closed reading reply body");
                 }
             }
-            if (rseq == expected_seq) {
+            if (rseq == expected_seq16) {
                 return full;
             }
         } else if (type == 0) { // Error
             const std::uint16_t eseq = read_le<std::uint16_t>(pkt.data() + 2);
-            if (eseq == expected_seq) {
+            if (eseq == expected_seq16) {
                 return std::unexpected("X11 error code " + std::to_string(pkt[1]));
             }
             // Ignore asynchronous errors (e.g. BadWindow from already-closed client windows)
@@ -939,6 +969,16 @@ std::uint32_t X11WireClient::keycode_to_keysym(std::uint8_t keycode, std::uint16
         }
         if (ks0 >= 'A' && ks0 <= 'Z') return ks0 - 'A' + 'a';
         return ks0;
+    }
+
+    // X11 Core Protocol §12.7: if second symbol is a Keypad KeySym (0xFF80..0xFFBD),
+    // NumLock inverts Shift so Numpad 0..9 / '.' work naturally when NumLock is active.
+    if (ks1 >= 0xFF80u && ks1 <= 0xFFBDu) {
+        const bool numlock = (state & numlock_mask_) != 0;
+        if (shift != numlock) {
+            return ks1;
+        }
+        return (ks0 != 0) ? ks0 : ks1;
     }
 
     // Non-alphabetic keys: ignore CapsLock & NumLock for base ASCII symbol keys

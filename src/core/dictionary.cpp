@@ -121,6 +121,88 @@ SystemDictionary::load_from_memory(std::span<const std::byte> bytes, bool verify
         }
     }
 
+    const std::size_t syl_cnt = ShuangpinTable::syllable_count();
+
+    // Validate internal record, Trie, index, and CSR offsets against OOB reads
+    for (std::uint32_t i = 0; i < hdr.word_count; ++i) {
+        const auto* base = p + hdr.words_offset + static_cast<std::size_t>(i) * sizeof(BinaryWordRecord);
+        const auto u_off = read_le<std::uint32_t>(base + 0);
+        const auto s_off = read_le<std::uint32_t>(base + 4);
+        const auto vid = read_le<std::uint32_t>(base + 8);
+        const auto u_len = read_le<std::uint16_t>(base + 16);
+        const auto s_len = static_cast<std::uint8_t>(base[18]);
+
+        if (static_cast<std::uint64_t>(hdr.utf8_pool_offset) + u_off + u_len > bytes.size()) {
+            return std::unexpected("Corrupt dictionary word UTF-8 offset");
+        }
+        const std::uint64_t syl_byte_off =
+            static_cast<std::uint64_t>(hdr.syl_pool_offset) +
+            static_cast<std::uint64_t>(s_off) * sizeof(std::uint16_t);
+        if (syl_byte_off + static_cast<std::uint64_t>(s_len) * sizeof(std::uint16_t) > bytes.size()) {
+            return std::unexpected("Corrupt dictionary word syllable offset");
+        }
+        if (hdr.vocab_count == 0 ? (vid != 0) : (vid >= hdr.vocab_count)) {
+            return std::unexpected("Corrupt dictionary word vocab_id");
+        }
+        for (std::uint8_t k = 0; k < s_len; ++k) {
+            const auto sid = read_le<std::uint16_t>(p + syl_byte_off + k * sizeof(std::uint16_t));
+            if (sid >= syl_cnt) {
+                return std::unexpected("Corrupt dictionary syllable ID");
+            }
+        }
+    }
+
+    for (std::uint32_t i = 0; i < hdr.trie_node_count; ++i) {
+        const auto* nbase = p + hdr.trie_nodes_offset + static_cast<std::size_t>(i) * sizeof(BinaryTrieNode);
+        const auto eb = read_le<std::uint32_t>(nbase + 0);
+        const auto ee = read_le<std::uint32_t>(nbase + 4);
+        const auto wb = read_le<std::uint32_t>(nbase + 8);
+        const auto we = read_le<std::uint32_t>(nbase + 12);
+        if (eb > ee || ee > hdr.trie_edge_count || wb > we || we > hdr.trie_word_id_count) {
+            return std::unexpected("Corrupt dictionary Trie node range");
+        }
+    }
+
+    for (std::uint32_t i = 0; i < hdr.trie_edge_count; ++i) {
+        const auto* ebase = p + hdr.trie_edges_offset + static_cast<std::size_t>(i) * sizeof(BinaryTrieEdge);
+        const auto esyl = read_le<std::uint16_t>(ebase + 0);
+        const auto target = read_le<std::uint32_t>(ebase + 4);
+        if (esyl >= syl_cnt || target >= hdr.trie_node_count) {
+            return std::unexpected("Corrupt dictionary Trie edge target");
+        }
+    }
+
+    for (std::uint32_t i = 0; i < hdr.trie_word_id_count; ++i) {
+        const auto wid = read_le<std::uint32_t>(p + hdr.trie_words_offset + static_cast<std::size_t>(i) * 4u);
+        if (wid >= hdr.word_count) {
+            return std::unexpected("Corrupt dictionary Trie word ID");
+        }
+    }
+
+    for (std::uint32_t i = 0; i < hdr.abbrev_count; ++i) {
+        const auto* abase = p + hdr.abbrev_offset + static_cast<std::size_t>(i) * sizeof(BinaryAbbrevEntry);
+        const auto wid = read_le<std::uint32_t>(abase + 8);
+        if (wid >= hdr.word_count) {
+            return std::unexpected("Corrupt dictionary abbreviation word ID");
+        }
+    }
+
+    for (std::uint32_t i = 0; i < hdr.word_count; ++i) {
+        const auto wid = read_le<std::uint32_t>(p + hdr.utf8_rev_offset + static_cast<std::size_t>(i) * 4u);
+        if (wid >= hdr.word_count) {
+            return std::unexpected("Corrupt dictionary UTF-8 index word ID");
+        }
+    }
+
+    std::uint32_t prev_bi_row = 0;
+    for (std::uint32_t v = 0; v <= hdr.vocab_count; ++v) {
+        const auto cur_bi_row = read_le<std::uint32_t>(p + hdr.bigram_rows_offset + static_cast<std::size_t>(v) * 4u);
+        if (cur_bi_row < prev_bi_row || cur_bi_row > hdr.bigram_edge_count) {
+            return std::unexpected("Corrupt dictionary CSR bigram row offset");
+        }
+        prev_bi_row = cur_bi_row;
+    }
+
     data_ = bytes;
     header_ = hdr;
     return {};
@@ -170,9 +252,9 @@ BinaryWordRecord SystemDictionary::word_record(WordId id) const noexcept {
 }
 
 std::string_view SystemDictionary::word_text(const BinaryWordRecord& rec) const noexcept {
-    const std::size_t off = static_cast<std::size_t>(header_.utf8_pool_offset) + rec.utf8_offset;
+    const std::uint64_t off = static_cast<std::uint64_t>(header_.utf8_pool_offset) + rec.utf8_offset;
     if (off + rec.utf8_len > data_.size()) return {};
-    return std::string_view(reinterpret_cast<const char*>(data_.data() + off), rec.utf8_len);
+    return std::string_view(reinterpret_cast<const char*>(data_.data() + static_cast<std::size_t>(off)), rec.utf8_len);
 }
 
 std::string_view SystemDictionary::word_text(WordId id) const noexcept {
@@ -184,14 +266,21 @@ std::vector<SyllableId> SystemDictionary::word_syllables(WordId id) const {
     std::vector<SyllableId> out;
     if (id >= header_.word_count) return out;
     const auto rec = word_record(id);
-    const std::size_t byte_off = static_cast<std::size_t>(header_.syl_pool_offset) +
-                                 static_cast<std::size_t>(rec.syl_offset) * sizeof(std::uint16_t);
-    if (byte_off + static_cast<std::size_t>(rec.syl_len) * sizeof(std::uint16_t) > data_.size()) {
+    const std::uint64_t byte_off = static_cast<std::uint64_t>(header_.syl_pool_offset) +
+                                   static_cast<std::uint64_t>(rec.syl_offset) * sizeof(std::uint16_t);
+    if (byte_off + static_cast<std::uint64_t>(rec.syl_len) * sizeof(std::uint16_t) > data_.size()) {
         return out;
     }
+    const std::size_t syl_cnt = ShuangpinTable::syllable_count();
     out.reserve(rec.syl_len);
     for (std::uint8_t i = 0; i < rec.syl_len; ++i) {
-        out.push_back(read_le<std::uint16_t>(data_.data() + byte_off + i * sizeof(std::uint16_t)));
+        const auto sid = read_le<std::uint16_t>(
+            data_.data() + static_cast<std::size_t>(byte_off) + i * sizeof(std::uint16_t));
+        if (sid >= syl_cnt) {
+            out.clear();
+            return out;
+        }
+        out.push_back(sid);
     }
     return out;
 }
@@ -232,6 +321,9 @@ WordId SystemDictionary::trie_word_at(std::uint32_t trie_word_idx) const noexcep
 std::uint32_t SystemDictionary::trie_step(std::uint32_t node_idx, SyllableId syl) const noexcept {
     if (node_idx >= header_.trie_node_count) return kInvalidWordId;
     const auto node = trie_node(node_idx);
+    if (node.edge_begin > node.edge_end || node.edge_end > header_.trie_edge_count) {
+        return kInvalidWordId;
+    }
     std::uint32_t lo = node.edge_begin;
     std::uint32_t hi = node.edge_end;
     while (lo < hi) {
@@ -244,7 +336,8 @@ std::uint32_t SystemDictionary::trie_step(std::uint32_t node_idx, SyllableId syl
         } else if (esyl > syl) {
             hi = mid;
         } else {
-            return read_le<std::uint32_t>(ebase + 4);
+            const auto target = read_le<std::uint32_t>(ebase + 4);
+            return (target < header_.trie_node_count) ? target : kInvalidWordId;
         }
     }
     return kInvalidWordId;
@@ -254,10 +347,14 @@ void SystemDictionary::collect_node_words(std::uint32_t node_idx, std::size_t li
                                           std::vector<WordId>& out) const {
     if (node_idx >= header_.trie_node_count || limit == 0) return;
     const auto node = trie_node(node_idx);
+    if (node.word_begin > node.word_end || node.word_end > header_.trie_word_id_count) return;
     const std::uint32_t avail = node.word_end - node.word_begin;
     const std::uint32_t take = static_cast<std::uint32_t>(std::min<std::size_t>(avail, limit));
     for (std::uint32_t i = 0; i < take; ++i) {
-        out.push_back(trie_word_at(node.word_begin + i));
+        const WordId wid = trie_word_at(node.word_begin + i);
+        if (wid < header_.word_count) {
+            out.push_back(wid);
+        }
     }
 }
 
@@ -284,21 +381,26 @@ void SystemDictionary::collect_subtree_completions(std::uint32_t node_idx, std::
     std::size_t head = 0;
     while (head < queue.size() && queue.size() < 96) {
         const auto cur = queue[head++];
+        if (cur.node >= header_.trie_node_count) continue;
         const auto tnode = trie_node(cur.node);
-        if (cur.depth > 0) {
+        if (cur.depth > 0 && tnode.word_begin <= tnode.word_end && tnode.word_end <= header_.trie_word_id_count) {
             // Take top 3 words from each visited descendant node
             const std::uint32_t cnt = std::min<std::uint32_t>(tnode.word_end - tnode.word_begin, 3u);
             for (std::uint32_t i = 0; i < cnt; ++i) {
                 const WordId wid = trie_word_at(tnode.word_begin + i);
-                found.push_back({wid, word_record(wid).log10_prob_centi});
+                if (wid < header_.word_count) {
+                    found.push_back({wid, word_record(wid).log10_prob_centi});
+                }
             }
         }
-        if (cur.depth < max_depth) {
+        if (cur.depth < max_depth && tnode.edge_begin <= tnode.edge_end && tnode.edge_end <= header_.trie_edge_count) {
             for (std::uint32_t e = tnode.edge_begin; e < tnode.edge_end && queue.size() < 96; ++e) {
                 const auto* ebase = data_.data() + header_.trie_edges_offset +
                                     static_cast<std::size_t>(e) * sizeof(BinaryTrieEdge);
                 const std::uint32_t child = read_le<std::uint32_t>(ebase + 4);
-                queue.push_back({child, static_cast<std::uint8_t>(cur.depth + 1)});
+                if (child < header_.trie_node_count) {
+                    queue.push_back({child, static_cast<std::uint8_t>(cur.depth + 1)});
+                }
             }
         }
     }
@@ -337,8 +439,11 @@ void SystemDictionary::lookup_abbreviation(std::uint64_t packed_key, std::size_t
         const auto* base = data_.data() + header_.abbrev_offset +
                            static_cast<std::size_t>(idx) * sizeof(BinaryAbbrevEntry);
         if (read_le<std::uint64_t>(base) != packed_key) break;
-        out.push_back(read_le<std::uint32_t>(base + 8));
-        ++count;
+        const WordId wid = read_le<std::uint32_t>(base + 8);
+        if (wid < header_.word_count) {
+            out.push_back(wid);
+            ++count;
+        }
     }
 }
 
@@ -363,7 +468,9 @@ std::vector<WordId> SystemDictionary::lookup_by_utf8(std::string_view utf8_word)
         const WordId wid = read_le<std::uint32_t>(
             data_.data() + header_.utf8_rev_offset + static_cast<std::size_t>(idx) * sizeof(std::uint32_t));
         if (word_text(wid) != utf8_word) break;
-        out.push_back(wid);
+        if (wid < header_.word_count) {
+            out.push_back(wid);
+        }
     }
     // Order multiple readings of a heteronym descending by log10 probability
     std::sort(out.begin(), out.end(), [&](WordId a, WordId b) {
@@ -380,6 +487,9 @@ float SystemDictionary::transition_delta(std::uint32_t prev_vocab_id, float prev
     const auto* rows_base = data_.data() + header_.bigram_rows_offset;
     const std::uint32_t beg = read_le<std::uint32_t>(rows_base + static_cast<std::size_t>(prev_vocab_id) * 4);
     const std::uint32_t end = read_le<std::uint32_t>(rows_base + static_cast<std::size_t>(prev_vocab_id + 1) * 4);
+    if (beg > end || end > header_.bigram_edge_count) {
+        return prev_backoff;
+    }
 
     std::uint32_t lo = beg;
     std::uint32_t hi = end;
@@ -418,13 +528,23 @@ std::string UserDictionary::normalize_code(std::string_view raw_code) {
 
 namespace {
 
-[[nodiscard]] std::uint64_t compute_code_abbrev(std::string_view norm_code) noexcept {
-    // For an even-length 2*K shuangpin code, initial keys are norm_code[0], norm_code[2], ...
-    if (norm_code.size() < 4 || (norm_code.size() & 1u) != 0) return 0;
-    const std::size_t k = norm_code.size() / 2;
-    if (k < 2 || k > kMaxAbbrevLen) return 0;
+[[nodiscard]] bool is_valid_full_shuangpin_code(std::string_view norm_code, std::size_t cp_len) noexcept {
+    if (cp_len == 0 || norm_code.size() != cp_len * 2) return false;
+    for (std::size_t i = 0; i < norm_code.size(); i += 2) {
+        if (ShuangpinTable::decode_pair(norm_code[i], norm_code[i + 1]).empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::uint64_t compute_code_abbrev(std::string_view norm_code, std::size_t cp_len) noexcept {
+    // Only index 2..8 syllable full 2*K Shuangpin codes into the abbreviation table
+    if (cp_len < 2 || cp_len > kMaxAbbrevLen || !is_valid_full_shuangpin_code(norm_code, cp_len)) {
+        return 0;
+    }
     std::string initials;
-    initials.reserve(k);
+    initials.reserve(cp_len);
     for (std::size_t i = 0; i < norm_code.size(); i += 2) {
         initials.push_back(norm_code[i]);
     }
@@ -464,6 +584,8 @@ struct ParsedTsvRow {
         r.code = UserDictionary::normalize_code(std::string_view(line).substr(0, t1));
         r.word = line.substr(t1 + 1, t2 - (t1 + 1));
         if (r.code.empty() || r.word.empty() || !utf8::is_valid(r.word)) continue;
+        const std::size_t cp_len = utf8::codepoint_count(r.word);
+        if (cp_len > 12 || !is_valid_full_shuangpin_code(r.code, cp_len)) continue;
 
         const std::string hits_s = (t3 == std::string::npos)
                                        ? line.substr(t2 + 1)
@@ -507,7 +629,7 @@ bool UserDictionary::load(const std::string& path) {
         UserDictEntry e;
         e.code = std::move(r.code);
         e.word = std::move(r.word);
-        e.abbrev_key = compute_code_abbrev(e.code);
+        e.abbrev_key = compute_code_abbrev(e.code, utf8::codepoint_count(e.word));
         e.base_hits = r.hits;
         e.pending_delta = 0;
         e.last_seq = r.seq;
@@ -531,7 +653,7 @@ void UserDictionary::record_selection(std::string_view raw_shuangpin_code, std::
     if (is_auto_composed && (cp_len < kMinAutoPhraseChars || cp_len > kMaxAutoPhraseChars)) {
         return;
     }
-    if (cp_len > 12) return;
+    if (cp_len > 12 || !is_valid_full_shuangpin_code(code, cp_len)) return;
 
     const std::string key = make_user_key(code, word);
     pending_tombstones_.erase(key);
@@ -541,7 +663,7 @@ void UserDictionary::record_selection(std::string_view raw_shuangpin_code, std::
         UserDictEntry e;
         e.code = code;
         e.word = std::string(word);
-        e.abbrev_key = compute_code_abbrev(e.code);
+        e.abbrev_key = compute_code_abbrev(e.code, cp_len);
         e.base_hits = 0;
         // Probationary hit_count = 1 for auto-composed phrase; explicit single selection starts at 2
         e.pending_delta = is_auto_composed ? 1 : 2;
@@ -737,7 +859,7 @@ bool UserDictionary::flush() {
                     UserDictEntry e;
                     e.code = std::move(r.code);
                     e.word = std::move(r.word);
-                    e.abbrev_key = compute_code_abbrev(e.code);
+                    e.abbrev_key = compute_code_abbrev(e.code, utf8::codepoint_count(e.word));
                     e.base_hits = r.hits;
                     e.pending_delta = 0;
                     e.last_seq = r.seq;
@@ -752,6 +874,18 @@ bool UserDictionary::flush() {
                         seq_counter_ = it->second.last_seq + 1;
                     }
                 }
+            }
+            // Any entry deleted on disk by another process loses its stale disk base_hits
+            // so flushing local updates never resurrects cross-process deletions.
+            for (auto it = entries_.begin(); it != entries_.end();) {
+                if (!seen_on_disk.contains(it->first)) {
+                    it->second.base_hits = 0;
+                    if (it->second.total_hits() == 0) {
+                        it = entries_.erase(it);
+                        continue;
+                    }
+                }
+                ++it;
             }
         }
     }

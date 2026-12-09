@@ -48,6 +48,7 @@ struct QueryExplanation {
     std::string summary_pinyin;
     std::string summary_flypy;
     std::string summary_abbrev;
+    std::string summary_mnemonic;
     std::vector<CharacterQueryInfo> char_breakdown;
     std::vector<Candidate> decoded_candidates;
 };

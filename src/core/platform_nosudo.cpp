@@ -72,7 +72,7 @@ std::int64_t monotonic_ms() noexcept {
 }
 
 std::string get_home_dir() {
-    if (const char* env_home = std::getenv("HOME"); env_home != nullptr && env_home[0] != '\0') {
+    if (const char* env_home = std::getenv("HOME"); env_home != nullptr && env_home[0] == '/') {
         return std::string(env_home);
     }
     // Pure /etc/passwd scan matching getuid() — avoids static glibc getpwuid -> NSS dlopen crash!
@@ -94,22 +94,23 @@ std::string get_home_dir() {
             fields[count++] = rem.substr(0, pos);
             rem.remove_prefix(pos + 1);
         }
-        if (count >= 6 && fields[2] == target_uid && !fields[5].empty()) {
+        if (count >= 6 && fields[2] == target_uid && !fields[5].empty() && fields[5].front() == '/') {
             return std::string(fields[5]);
         }
     }
-    return "/tmp";
+    // UID-namespaced fallback for LDAP/SSSD accounts invoked with HOME unset so multi-user nodes never collide
+    return "/tmp/flypy-uid-" + target_uid;
 }
 
 std::string get_xdg_config_dir() {
-    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && xdg[0] != '\0') {
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && xdg[0] == '/') {
         return std::string(xdg) + "/flypy";
     }
     return get_home_dir() + "/.config/flypy";
 }
 
 std::string get_xdg_data_dir() {
-    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && xdg[0] != '\0') {
+    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && xdg[0] == '/') {
         return std::string(xdg) + "/flypy";
     }
     return get_home_dir() + "/.local/share/flypy";
@@ -133,7 +134,7 @@ bool ensure_dir_recursive(std::string_view path) {
                 cur.push_back('/');
             }
             cur.append(part);
-            if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) {
+            if (::mkdir(cur.c_str(), 0700) != 0) {
                 struct stat st{};
                 if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
                     return false;

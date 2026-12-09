@@ -112,7 +112,7 @@ void ImeSession::refresh_candidates() {
 }
 
 bool ImeSession::delete_user_candidate_in_page(std::size_t slot_in_page) {
-    if (user_dict_ == nullptr || candidates_.empty()) return false;
+    if (user_dict_ == nullptr || candidates_.empty() || slot_in_page >= config_.page_size) return false;
     const std::size_t global_idx = page_index_ * config_.page_size + slot_in_page;
     if (global_idx >= candidates_.size()) return false;
     const Candidate& cand = candidates_[global_idx];
@@ -152,7 +152,19 @@ ProcessResult ImeSession::select_page_candidate(std::size_t slot_in_page) {
 
     // Boost user dictionary whenever user explicitly picked a non-default candidate or confirmed a user entry
     if (user_dict_ != nullptr && (global_idx > 0 || chosen.from_user_dict)) {
-        user_dict_->record_selection(consumed_code, chosen.text, /*is_auto_composed=*/false);
+        if (chosen.kind == CandidateKind::AbbrevWord) {
+            if (chosen.from_user_dict) {
+                const std::uint64_t akey = ShuangpinTable::pack_abbrev_key(consumed_code);
+                for (const UserDictEntry* ue : user_dict_->lookup_abbreviation(akey, 16)) {
+                    if (ue->word == chosen.text) {
+                        user_dict_->record_selection(ue->code, chosen.text, /*is_auto_composed=*/false);
+                        break;
+                    }
+                }
+            }
+        } else {
+            user_dict_->record_selection(consumed_code, chosen.text, /*is_auto_composed=*/false);
+        }
     }
 
     partial_stack_.push_back(PartialSelection{
@@ -194,9 +206,13 @@ ProcessResult ImeSession::select_page_candidate(std::size_t slot_in_page) {
 ProcessResult ImeSession::process_key(const KeyEvent& ev) {
     ProcessResult res;
 
-    // 1. Global mode toggle: Ctrl+Space (Ctrl + ' '), ToggleMode, or X11 bare ShiftTap
-    const bool is_ctrl_space = (ev.code == KeyCode::Char && ev.ch == ' ' && (ev.mods & kModCtrl) != 0);
-    if (ev.code == KeyCode::ToggleMode || is_ctrl_space || ev.code == KeyCode::ShiftTap) {
+    // 1. Global mode toggle: Ctrl+Space, Ctrl+\, ToggleMode, or X11 bare ShiftTap
+    const bool is_ctrl_toggle_char =
+        (ev.code == KeyCode::Char &&
+         (ev.ch == ' ' || ev.ch == '\\') &&
+         (ev.mods & kModCtrl) != 0 &&
+         (ev.mods & (kModAlt | kModSuper)) == 0);
+    if (ev.code == KeyCode::ToggleMode || is_ctrl_toggle_char || ev.code == KeyCode::ShiftTap) {
         res.handled = true;
         res.mode_changed = true;
 
@@ -204,14 +220,12 @@ ProcessResult ImeSession::process_key(const KeyEvent& ev) {
             state_ = SessionState::IdleChinese;
             punct_.reset_context();
         } else {
-            // If ShiftTap / Toggle while composing or in TempEnglish, commit raw ASCII buffer & switch to English
+            // If ShiftTap / Toggle while composing or in TempEnglish, commit active buffer & switch to English
             if (state_ == SessionState::TempEnglish && !temp_english_buf_.empty()) {
                 res.committed_text = temp_english_buf_;
-            } else if (state_ == SessionState::Composing && !raw_code_.empty()) {
-                if (ev.code == KeyCode::ShiftTap) {
-                    res.committed_text = composed_partial_prefix() +
-                                         raw_code_.substr(std::min(raw_cursor_, raw_code_.size()));
-                }
+            } else if (state_ == SessionState::Composing && (!raw_code_.empty() || !partial_stack_.empty())) {
+                res.committed_text = composed_partial_prefix() +
+                                     raw_code_.substr(std::min(raw_cursor_, raw_code_.size()));
             }
             reset_composition();
             state_ = SessionState::DirectEnglish;
@@ -272,7 +286,14 @@ ProcessResult ImeSession::process_key(const KeyEvent& ev) {
         if (ev.code == KeyCode::Backspace) {
             res.handled = true;
             if (!temp_english_buf_.empty()) {
-                temp_english_buf_.pop_back();
+                std::size_t cut = temp_english_buf_.size() - 1;
+                std::size_t cont = 0;
+                while (cut > 0 && cont < 3 &&
+                       (static_cast<std::uint8_t>(temp_english_buf_[cut]) & 0xC0u) == 0x80u) {
+                    --cut;
+                    ++cont;
+                }
+                temp_english_buf_.erase(cut);
             }
             if (temp_english_buf_.empty()) {
                 state_ = SessionState::IdleChinese;
@@ -487,25 +508,39 @@ ProcessResult ImeSession::process_key(const KeyEvent& ev) {
             return res;
         }
 
-        // Punctuation pressed while composing: auto-commit top full-span candidate, then emit punctuation!
-        punct_.notify_non_digit_action();
-        if (const auto mapped = punct_.translate(c, config_.full_width_punctuation); mapped.has_value()) {
-            res.handled = true;
+        // Punctuation or symbol pressed while composing: commit active/top candidate (preserving any unconsumed tail) + symbol!
+        auto build_punct_auto_commit = [&]() -> std::string {
             std::string committed = composed_partial_prefix();
+            const std::size_t safe_cursor = std::min(raw_cursor_, raw_code_.size());
+            const std::size_t rem_len = raw_code_.size() - safe_cursor;
             if (!candidates_.empty()) {
-                // Prefer first candidate that consumes remaining buffer, else candidate #0
-                const std::size_t rem_len = raw_code_.size() - std::min(raw_cursor_, raw_code_.size());
-                const Candidate* best = &candidates_[0];
-                for (const auto& cand : candidates_) {
-                    if (cand.consumed_raw_len >= rem_len) {
-                        best = &cand;
-                        break;
+                const std::size_t hi_idx = page_index_ * config_.page_size + highlight_in_page_;
+                const Candidate* best = nullptr;
+                if ((page_index_ > 0 || highlight_in_page_ > 0) && hi_idx < candidates_.size()) {
+                    best = &candidates_[hi_idx];
+                } else {
+                    best = &candidates_[0];
+                    for (const auto& cand : candidates_) {
+                        if (cand.consumed_raw_len >= rem_len) {
+                            best = &cand;
+                            break;
+                        }
                     }
                 }
                 committed.append(best->text);
+                if (best->consumed_raw_len < rem_len) {
+                    committed.append(raw_code_.substr(safe_cursor + best->consumed_raw_len));
+                }
             } else {
-                committed.append(raw_code_.substr(std::min(raw_cursor_, raw_code_.size())));
+                committed.append(raw_code_.substr(safe_cursor));
             }
+            return committed;
+        };
+
+        punct_.notify_non_digit_action();
+        if (const auto mapped = punct_.translate(c, config_.full_width_punctuation); mapped.has_value()) {
+            res.handled = true;
+            std::string committed = build_punct_auto_commit();
             committed.append(*mapped);
             reset_composition();
             res.committed_text = std::move(committed);
@@ -513,14 +548,9 @@ ProcessResult ImeSession::process_key(const KeyEvent& ev) {
             return res;
         }
 
-        // Unmapped symbol while composing: commit top candidate + literal symbol
+        // Unmapped symbol while composing: commit active/top candidate (plus unconsumed tail) + literal symbol
         res.handled = true;
-        std::string committed = composed_partial_prefix();
-        if (!candidates_.empty()) {
-            committed.append(candidates_[0].text);
-        } else {
-            committed.append(raw_code_.substr(std::min(raw_cursor_, raw_code_.size())));
-        }
+        std::string committed = build_punct_auto_commit();
         committed.push_back(c);
         reset_composition();
         res.committed_text = std::move(committed);

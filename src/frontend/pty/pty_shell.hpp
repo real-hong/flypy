@@ -45,15 +45,19 @@ private:
     enum class ChildStreamState : std::uint8_t {
         Ground = 0,
         Esc = 1,
-        Csi = 2,
-        Osc = 3,
-        OscEsc = 4,
+        EscIntermediate = 2,
+        Csi = 3,
+        Osc = 4,
+        OscEsc = 5,
+        Dcs = 6,
+        DcsEsc = 7,
     };
 
     void update_window_size(int master_fd, int outer_in_fd, int outer_out_fd, bool reserve_row);
     void filter_child_output(std::string_view chunk, bool reserve_row);
     void append_clamped_decstbm(std::string_view csi_params);
     void render_status_bar_to_buf();
+    void flush_pending_resize_sequences();
     void process_input_bytes(bool timeout_expired);
     void feed_ime_key(const KeyEvent& kev, std::string_view raw_fallback_bytes);
     void queue_to_child(std::string_view bytes);
@@ -84,7 +88,12 @@ private:
     // Child output streaming UTF-8 & ANSI CSI state machine
     ChildStreamState child_state_ = ChildStreamState::Ground;
     int child_utf8_rem_ = 0;
+    std::string child_esc_buf_;
     std::string child_csi_buf_;
+    std::size_t child_str_len_ = 0;
+    int pending_clear_row_ = 0;
+    bool pending_decstbm_refresh_ = false;
+    bool pending_decstbm_reset_ = false;
     bool status_bar_dirty_ = true;
 };
 

@@ -23,7 +23,27 @@ constexpr std::uint32_t kXK_Down = 0xFF54u;
 constexpr std::uint32_t kXK_Page_Up = 0xFF55u;
 constexpr std::uint32_t kXK_Page_Down = 0xFF56u;
 constexpr std::uint32_t kXK_End = 0xFF57u;
+constexpr std::uint32_t kXK_KP_Space = 0xFF80u;
+constexpr std::uint32_t kXK_KP_Tab = 0xFF89u;
 constexpr std::uint32_t kXK_KP_Enter = 0xFF8Du;
+constexpr std::uint32_t kXK_KP_Home = 0xFF95u;
+constexpr std::uint32_t kXK_KP_Left = 0xFF96u;
+constexpr std::uint32_t kXK_KP_Up = 0xFF97u;
+constexpr std::uint32_t kXK_KP_Right = 0xFF98u;
+constexpr std::uint32_t kXK_KP_Down = 0xFF99u;
+constexpr std::uint32_t kXK_KP_Prior = 0xFF9Au;
+constexpr std::uint32_t kXK_KP_Next = 0xFF9Bu;
+constexpr std::uint32_t kXK_KP_End = 0xFF9Cu;
+constexpr std::uint32_t kXK_KP_Delete = 0xFF9Fu;
+constexpr std::uint32_t kXK_KP_Multiply = 0xFFAAu;
+constexpr std::uint32_t kXK_KP_Add = 0xFFABu;
+constexpr std::uint32_t kXK_KP_Separator = 0xFFACu;
+constexpr std::uint32_t kXK_KP_Subtract = 0xFFADu;
+constexpr std::uint32_t kXK_KP_Decimal = 0xFFAEu;
+constexpr std::uint32_t kXK_KP_Divide = 0xFFAFu;
+constexpr std::uint32_t kXK_KP_0 = 0xFFB0u;
+constexpr std::uint32_t kXK_KP_9 = 0xFFB9u;
+constexpr std::uint32_t kXK_KP_Equal = 0xFFBDu;
 constexpr std::uint32_t kXK_Shift_L = 0xFFE1u;
 constexpr std::uint32_t kXK_Shift_R = 0xFFE2u;
 
@@ -73,6 +93,9 @@ XimServer::start(std::string_view display_str) {
     for (std::size_t i = 0; i < s2c_prop_atoms_.size(); ++i) {
         s2c_prop_atoms_[i] = x11_.intern_atom("_FLYPY_XIM_S2C_" + std::to_string(i));
     }
+
+    // Track dynamic root screen resolution changes (XRandR / VNC resize)
+    (void)x11_.select_input(x11_.root_window(), kX11StructureNotifyMask);
 
     if (!register_xim_server_atoms()) {
         shutdown();
@@ -224,6 +247,15 @@ void XimServer::handle_x11_event(const std::array<std::uint8_t, 32>& ev) {
         case kX11EventDestroyNotify: {
             const std::uint32_t destroyed_win = read_le<std::uint32_t>(ev.data() + 8);
             handle_destroy_notify(destroyed_win);
+            break;
+        }
+        case kX11EventConfigureNotify: {
+            const std::uint32_t cfg_win = read_le<std::uint32_t>(ev.data() + 8);
+            if (cfg_win == x11_.root_window()) {
+                const int w = read_le<std::uint16_t>(ev.data() + 20);
+                const int h = read_le<std::uint16_t>(ev.data() + 22);
+                x11_.set_screen_size(w, h);
+            }
             break;
         }
         case kX11EventMappingNotify: {
@@ -854,8 +886,6 @@ void XimServer::handle_forward_event(ClientConnection& conn, std::span<const std
         return;
     }
     InputContextState& ic = it->second;
-    popup_owner_comm_win_ = conn.server_comm_win;
-    popup_owner_icid_ = icid;
 
     const std::uint8_t ev_type = static_cast<std::uint8_t>(xev[0] & 0x7Fu);
     const std::uint8_t keycode = xev[1];
@@ -905,7 +935,12 @@ void XimServer::handle_forward_event(ClientConnection& conn, std::span<const std
                 if (!res.committed_text.empty()) {
                     send_xim_commit(conn, imid, icid, res.committed_text);
                 }
-                update_popup_for_ic(ic);
+                if ((popup_owner_comm_win_ == conn.server_comm_win && popup_owner_icid_ == icid) ||
+                    ic.focused || !popup_mapped_) {
+                    popup_owner_comm_win_ = conn.server_comm_win;
+                    popup_owner_icid_ = icid;
+                    update_popup_for_ic(ic);
+                }
             }
             forward_back_unconsumed();
             return;
@@ -934,7 +969,9 @@ void XimServer::handle_forward_event(ClientConnection& conn, std::span<const std
     // Bypass exotic Mod3/Mod5 combinations cleanly
     if ((raw_state & ((kX11Mod3Mask | kX11Mod5Mask) & ~numlock)) != 0) {
         ic.session->reset_composition();
-        update_popup_for_ic(ic);
+        if (popup_owner_comm_win_ == conn.server_comm_win && popup_owner_icid_ == icid) {
+            hide_popup();
+        }
         forward_back_unconsumed();
         return;
     }
@@ -945,22 +982,43 @@ void XimServer::handle_forward_event(ClientConnection& conn, std::span<const std
     if (keysym >= 0x20u && keysym <= 0x7Eu) {
         kev.code = KeyCode::Char;
         kev.ch = static_cast<char>(keysym);
+    } else if (keysym >= kXK_KP_0 && keysym <= kXK_KP_9) {
+        kev.code = KeyCode::Char;
+        kev.ch = static_cast<char>('0' + (keysym - kXK_KP_0));
     } else {
         switch (keysym) {
             case kXK_BackSpace: kev.code = KeyCode::Backspace; break;
-            case kXK_Delete: kev.code = KeyCode::Delete; break;
+            case kXK_Delete:
+            case kXK_KP_Delete: kev.code = KeyCode::Delete; break;
             case kXK_Return:
             case kXK_KP_Enter: kev.code = KeyCode::Enter; break;
             case kXK_Escape: kev.code = KeyCode::Escape; break;
-            case kXK_Tab: kev.code = KeyCode::Tab; break;
-            case kXK_Up: kev.code = KeyCode::Up; break;
-            case kXK_Down: kev.code = KeyCode::Down; break;
-            case kXK_Left: kev.code = KeyCode::Left; break;
-            case kXK_Right: kev.code = KeyCode::Right; break;
-            case kXK_Page_Up: kev.code = KeyCode::PageUp; break;
-            case kXK_Page_Down: kev.code = KeyCode::PageDown; break;
-            case kXK_Home: kev.code = KeyCode::Home; break;
-            case kXK_End: kev.code = KeyCode::End; break;
+            case kXK_Tab:
+            case kXK_KP_Tab: kev.code = KeyCode::Tab; break;
+            case kXK_Up:
+            case kXK_KP_Up: kev.code = KeyCode::Up; break;
+            case kXK_Down:
+            case kXK_KP_Down: kev.code = KeyCode::Down; break;
+            case kXK_Left:
+            case kXK_KP_Left: kev.code = KeyCode::Left; break;
+            case kXK_Right:
+            case kXK_KP_Right: kev.code = KeyCode::Right; break;
+            case kXK_Page_Up:
+            case kXK_KP_Prior: kev.code = KeyCode::PageUp; break;
+            case kXK_Page_Down:
+            case kXK_KP_Next: kev.code = KeyCode::PageDown; break;
+            case kXK_Home:
+            case kXK_KP_Home: kev.code = KeyCode::Home; break;
+            case kXK_End:
+            case kXK_KP_End: kev.code = KeyCode::End; break;
+            case kXK_KP_Space: kev.code = KeyCode::Char; kev.ch = ' '; break;
+            case kXK_KP_Multiply: kev.code = KeyCode::Char; kev.ch = '*'; break;
+            case kXK_KP_Add: kev.code = KeyCode::Char; kev.ch = '+'; break;
+            case kXK_KP_Separator: kev.code = KeyCode::Char; kev.ch = ','; break;
+            case kXK_KP_Subtract: kev.code = KeyCode::Char; kev.ch = '-'; break;
+            case kXK_KP_Decimal: kev.code = KeyCode::Char; kev.ch = '.'; break;
+            case kXK_KP_Divide: kev.code = KeyCode::Char; kev.ch = '/'; break;
+            case kXK_KP_Equal: kev.code = KeyCode::Char; kev.ch = '='; break;
             default: mapped = false; break;
         }
     }
@@ -971,6 +1029,8 @@ void XimServer::handle_forward_event(ClientConnection& conn, std::span<const std
     }
 
     const ProcessResult res = ic.session->process_key(kev);
+    popup_owner_comm_win_ = conn.server_comm_win;
+    popup_owner_icid_ = icid;
     update_popup_for_ic(ic);
 
     if (!res.handled) {
@@ -1054,6 +1114,8 @@ void XimServer::hide_popup() {
         (void)x11_.unmap_window(popup_win_);
     }
     popup_mapped_ = false;
+    popup_owner_comm_win_ = 0;
+    popup_owner_icid_ = 0;
 }
 
 } // namespace flypy

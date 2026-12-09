@@ -7,6 +7,7 @@
 #include "embedded_resources.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -339,4 +340,229 @@ FLYPY_TEST(DictionaryAndDecoder, UserDictProbationaryAutoLearnConcurrentDeltaMer
     EXPECT_TRUE(verify_after_del.lookup_exact("hefw").empty());
 
     ::unlink(ufile.c_str());
+}
+
+FLYPY_TEST(DictionaryAndDecoder, InternalFlypIndexCorruptionAndMmapFileLoading) {
+    const auto valid_span = embedded::system_dictionary_bytes();
+    const auto recompute_crc = [](std::vector<std::byte>& b) {
+        const std::uint32_t crc = compute_crc32(std::span<const std::byte>(b).subspan(sizeof(BinaryDictHeader)));
+        write_le<std::uint32_t>(b.data() + 36, crc);
+    };
+
+    const auto trie_nodes_off = read_le<std::uint32_t>(valid_span.data() + 44);
+    const auto words_off = read_le<std::uint32_t>(valid_span.data() + 40);
+    const auto bigram_rows_off = read_le<std::uint32_t>(valid_span.data() + 64);
+    const auto syl_pool_off = read_le<std::uint32_t>(valid_span.data() + 72);
+
+    // 1. Corrupt BinaryTrieNode::edge_end > trie_edge_count (with valid CRC32 & verify_crc=false)
+    {
+        std::vector<std::byte> b(valid_span.begin(), valid_span.end());
+        write_le<std::uint32_t>(b.data() + trie_nodes_off + 4, 0x7FFFFFFFu);
+        recompute_crc(b);
+        SystemDictionary d;
+        EXPECT_FALSE(d.load_from_memory(b, /*verify_crc=*/true).has_value());
+        EXPECT_FALSE(d.load_from_memory(b, /*verify_crc=*/false).has_value());
+    }
+
+    // 2. Corrupt BinaryTrieNode::word_begin > word_end (unsigned underflow guard)
+    {
+        std::vector<std::byte> b(valid_span.begin(), valid_span.end());
+        write_le<std::uint32_t>(b.data() + trie_nodes_off + 8, 100u);
+        write_le<std::uint32_t>(b.data() + trie_nodes_off + 12, 50u);
+        recompute_crc(b);
+        SystemDictionary d;
+        EXPECT_FALSE(d.load_from_memory(b, /*verify_crc=*/true).has_value());
+    }
+
+    // 3. Corrupt CSR bigram_rows offset > bigram_edge_count
+    {
+        std::vector<std::byte> b(valid_span.begin(), valid_span.end());
+        write_le<std::uint32_t>(b.data() + bigram_rows_off + 4, 0x7FFFFFFFu);
+        recompute_crc(b);
+        SystemDictionary d;
+        EXPECT_FALSE(d.load_from_memory(b, /*verify_crc=*/true).has_value());
+    }
+
+    // 4. Corrupt SyllableId >= ShuangpinTable::syllable_count()
+    {
+        std::vector<std::byte> b(valid_span.begin(), valid_span.end());
+        write_le<std::uint16_t>(b.data() + syl_pool_off, 9999u);
+        recompute_crc(b);
+        SystemDictionary d;
+        EXPECT_FALSE(d.load_from_memory(b, /*verify_crc=*/true).has_value());
+    }
+
+    // 5. Corrupt BinaryWordRecord::vocab_id >= vocab_count
+    {
+        std::vector<std::byte> b(valid_span.begin(), valid_span.end());
+        write_le<std::uint32_t>(b.data() + words_off + 8, 0x7FFFFFFFu);
+        recompute_crc(b);
+        SystemDictionary d;
+        EXPECT_FALSE(d.load_from_memory(b, /*verify_crc=*/true).has_value());
+    }
+
+    // 6. Test SystemDictionary::load_from_file mmap lifecycle & move semantics
+    const std::string tmp_dict = "/tmp/flypy_mmap_dict_" + std::to_string(static_cast<long>(::getpid())) + ".dict";
+    {
+        std::ofstream ofs(tmp_dict, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(valid_span.data()), static_cast<std::streamsize>(valid_span.size()));
+    }
+    {
+        SystemDictionary d_file;
+        ASSERT_TRUE(d_file.load_from_file(tmp_dict, /*verify_crc=*/true).has_value());
+        EXPECT_EQ(d_file.word_count(), get_sys_dict().word_count());
+        SystemDictionary d_moved(std::move(d_file));
+        EXPECT_TRUE(d_moved.is_loaded());
+        EXPECT_FALSE(d_moved.lookup_by_utf8("小鹤").empty());
+    }
+    ::unlink(tmp_dict.c_str());
+    SystemDictionary d_missing;
+    EXPECT_FALSE(d_missing.load_from_file(tmp_dict + ".missing").has_value());
+}
+
+FLYPY_TEST(DictionaryAndDecoder, CrossProcessDeleteNonResurrectionProbationaryAndAbbrevSafety) {
+    const auto& sys = get_sys_dict();
+    const std::string ufile = "/tmp/flypy_udict_xproc_" + std::to_string(static_cast<long>(::getpid())) + ".tsv";
+    ::unlink(ufile.c_str());
+
+    // 1. Cross-process deletion MUST NOT be resurrected by another running flypy process (H1)
+    {
+        UserDictionary seed;
+        ASSERT_TRUE(seed.load(ufile));
+        seed.record_selection("hefw", "鹤飞", /*is_auto_composed=*/false);
+        ASSERT_TRUE(seed.flush());
+    }
+    {
+        UserDictionary proc_a;
+        UserDictionary proc_b;
+        ASSERT_TRUE(proc_a.load(ufile));
+        ASSERT_TRUE(proc_b.load(ufile));
+        ASSERT_EQ(proc_b.lookup_exact("hefw").size(), 1u);
+
+        // Process A deletes "鹤飞" and flushes to disk
+        EXPECT_TRUE(proc_a.remove_entry("hefw", "鹤飞"));
+        ASSERT_TRUE(proc_a.flush());
+
+        // Process B records an unrelated phrase "阿爸" and flushes -> must merge disk state and DROP deleted "鹤飞"!
+        proc_b.record_selection("aaba", "阿爸", /*is_auto_composed=*/false);
+        ASSERT_TRUE(proc_b.flush());
+
+        UserDictionary verify;
+        ASSERT_TRUE(verify.load(ufile));
+        EXPECT_TRUE(verify.lookup_exact("hefw").empty());
+        EXPECT_EQ(verify.lookup_exact("aaba").size(), 1u);
+    }
+
+    // 2. Selecting AbbrevWord ("hf", "nhuj") or mixed apostrophe ("x'h'ulpb") MUST NOT hijack exact Shuangpin keys (H2)
+    {
+        UserDictionary udict;
+        ASSERT_TRUE(udict.load(ufile));
+        udict.record_selection("hefw", "鹤飞", /*is_auto_composed=*/false);
+
+        ImeSession s(sys, &udict);
+        // Type 2-key abbreviation "hf" and select user AbbrevWord "鹤飞"
+        (void)s.process_key(KeyEvent::ascii('h'));
+        (void)s.process_key(KeyEvent::ascii('f'));
+        int hf_slot = -1;
+        for (const auto& vc : s.current_preedit_view().page_candidates) {
+            if (vc.text == "鹤飞") {
+                hf_slot = static_cast<int>(vc.label_index);
+                break;
+            }
+        }
+        if (hf_slot >= 1) {
+            EXPECT_EQ(s.process_key(KeyEvent::ascii(static_cast<char>('0' + hf_slot))).committed_text, "鹤飞");
+        } else {
+            s.reset_composition();
+        }
+        // "hf" (= hen "很") exact bucket MUST remain completely unpolluted!
+        EXPECT_TRUE(udict.lookup_exact("hf").empty());
+
+        // Direct record_selection with abbreviation/mismatched length or 5-char auto-phrase must be rejected
+        udict.record_selection("nhuj", "你好世界", /*is_auto_composed=*/false);
+        EXPECT_TRUE(udict.lookup_exact("nhuj").empty());
+        EXPECT_TRUE(udict.lookup_abbreviation(ShuangpinTable::pack_abbrev_key("nu"), 8).empty());
+        udict.record_selection("xhulpb", "小鹤双拼", /*is_auto_composed=*/true);
+        EXPECT_TRUE(udict.lookup_exact("xhulpb").empty());
+        udict.record_selection("womfduuivsgo", "我们都是中国", /*is_auto_composed=*/true); // 6 chars > kMaxAutoPhraseChars(4)
+        EXPECT_TRUE(udict.lookup_exact("womfduuivsgo").empty());
+    }
+
+    // 3. Probationary auto-learning (hits=1 -> hits=2) AND novel multi-char user phrase recall inside sentences (M1)
+    {
+        ::unlink(ufile.c_str());
+        UserDictionary udict;
+        ASSERT_TRUE(udict.load(ufile));
+
+        // Probationary auto-composed 3-char user name "张小鹤" ("vhxnhe", absent from SystemDictionary Trie)
+        udict.record_selection("vhxnhe", "张小鹤", /*is_auto_composed=*/true);
+        ASSERT_EQ(udict.lookup_exact("vhxnhe").size(), 1u);
+        EXPECT_EQ(udict.lookup_exact("vhxnhe")[0]->total_hits(), 1u);
+
+        // Confirm a second time -> promotes hits to 2 (full boost)
+        udict.record_selection("vhxnhe", "张小鹤", /*is_auto_composed=*/false);
+        EXPECT_EQ(udict.lookup_exact("vhxnhe")[0]->total_hits(), 2u);
+
+        // Debounce check: flush_if_due within 100ms does not flush yet; >= 3000ms flushes cleanly
+        EXPECT_TRUE(udict.is_dirty());
+        const std::int64_t now = monotonic_ms();
+        EXPECT_TRUE(udict.flush_if_due(now + 10, 3000));
+        EXPECT_TRUE(udict.is_dirty());
+        EXPECT_TRUE(udict.flush_if_due(now + 3500, 3000));
+        EXPECT_FALSE(udict.is_dirty());
+
+        BigramBeamDecoder dec(sys, &udict);
+        // Standalone, sentence prefix ("张小鹤的"), and sentence suffix ("我是张小鹤") MUST all recall "张小鹤"!
+        const auto c_solo = dec.decode("vhxnhe");
+        ASSERT_FALSE(c_solo.empty());
+        EXPECT_EQ(c_solo[0].text, "张小鹤");
+
+        const auto c_pref = dec.decode("vhxnhede");
+        ASSERT_FALSE(c_pref.empty());
+        EXPECT_EQ(c_pref[0].text, "张小鹤的");
+
+        const auto c_suff = dec.decode("hrykvhxnhe");
+        ASSERT_FALSE(c_suff.empty());
+        EXPECT_EQ(c_suff[0].text, "欢迎张小鹤");
+        EXPECT_GE(candidate_rank(dec.decode("wouivhxnhe"), "我是张小鹤"), 0);
+    }
+
+    ::unlink(ufile.c_str());
+}
+
+FLYPY_TEST(DictionaryAndDecoder, ExplainQueryUmlautApostropheMnemonicAndEnableAbbrev) {
+    const auto& sys = get_sys_dict();
+    BigramBeamDecoder dec(sys);
+
+    // 1. UTF-8 'ü' Pinyin query ("lüe") -> canonical "lve", Shuangpin "lt", mnemonic, and "略" candidate (M3)
+    const auto q_lue = dec.explain_query("lüe");
+    EXPECT_EQ(q_lue.summary_pinyin, "lve");
+    EXPECT_EQ(q_lue.summary_flypy, "lt");
+    EXPECT_FALSE(q_lue.summary_mnemonic.empty());
+    EXPECT_GE(candidate_rank(q_lue.decoded_candidates, "略"), 0);
+
+    // 2. Full Pinyin query ("shuang") -> "ul" + mnemonic mentioning U=sh & L=iang/uang (M3)
+    const auto q_shuang = dec.explain_query("shuang");
+    EXPECT_EQ(q_shuang.summary_flypy, "ul");
+    EXPECT_NE(q_shuang.summary_mnemonic.find("U=sh"), std::string::npos);
+    EXPECT_NE(q_shuang.summary_mnemonic.find("L=iang/uang"), std::string::npos);
+
+    // 3. Multi-syllable apostrophe query ("xi'an") MUST NOT falsely claim 1-syllable "xian"/"xm" (M3)
+    const auto q_xian = dec.explain_query("xi'an");
+    EXPECT_TRUE(q_xian.summary_pinyin.empty());
+    EXPECT_TRUE(q_xian.summary_flypy.empty());
+    ASSERT_FALSE(q_xian.decoded_candidates.empty());
+    EXPECT_EQ(q_xian.decoded_candidates[0].text, "西安");
+
+    // 4. Multi-apostrophe DAG connectivity ("x'h'u'pb" -> "小鹤双拼", "w'm'd'j" -> "我们大家") (M2)
+    const auto c_xhupb = dec.decode("x'h'u'pb");
+    ASSERT_FALSE(c_xhupb.empty());
+    EXPECT_EQ(c_xhupb[0].text, "小鹤双拼");
+    EXPECT_GE(candidate_rank(dec.decode("w'm'd'j"), "我们大家"), 0);
+
+    // 5. DecodeContext::enable_abbrev = false disables whole-word Jianpin ("xhup")
+    DecodeContext no_abb;
+    no_abb.enable_abbrev = false;
+    EXPECT_EQ(candidate_rank(dec.decode("xhup", no_abb), "小鹤双拼"), -1);
+    EXPECT_EQ(dec.decode("xhup")[0].text, "小鹤双拼");
 }

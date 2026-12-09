@@ -19,9 +19,60 @@ namespace flypy {
 namespace {
 
 volatile std::sig_atomic_t g_pty_sigwinch = 0;
+volatile std::sig_atomic_t g_pty_term_sig = 0;
+volatile std::sig_atomic_t g_pty_sig_write_fd = -1;
 
-void handle_sigwinch(int) noexcept {
-    g_pty_sigwinch = 1;
+void handle_pty_signal(int sig) noexcept {
+    const int saved_errno = errno;
+    if (sig == SIGWINCH) {
+        g_pty_sigwinch = 1;
+    } else {
+        g_pty_term_sig = sig;
+    }
+    const int wfd = g_pty_sig_write_fd;
+    if (wfd >= 0) {
+        const char wake = '!';
+        (void)::write(wfd, &wake, 1);
+    }
+    errno = saved_errno;
+}
+
+[[nodiscard]] bool is_decstbm_params(std::string_view params) noexcept {
+    for (char c : params) {
+        if ((c < '0' || c > '9') && c != ';') {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::uint8_t decode_xterm_mod_param(int mod_param) noexcept {
+    if (mod_param <= 1) return kModNone;
+    const int bits = mod_param - 1;
+    std::uint8_t mods = kModNone;
+    if ((bits & 1) != 0) mods |= kModShift;
+    if ((bits & 2) != 0) mods |= kModAlt;
+    if ((bits & 4) != 0) mods |= kModCtrl;
+    if ((bits & 8) != 0) mods |= kModSuper;
+    return mods;
+}
+
+[[nodiscard]] std::uint8_t parse_csi_cursor_mods(std::string_view params) noexcept {
+    const auto semi = params.find(';');
+    if (semi == std::string_view::npos) return static_cast<std::uint8_t>(kModNone);
+    const std::string mod_s(params.substr(semi + 1));
+    const long v = std::strtol(mod_s.c_str(), nullptr, 10);
+    return (v > 1 && v <= 16) ? decode_xterm_mod_param(static_cast<int>(v)) : static_cast<std::uint8_t>(kModNone);
+}
+
+[[nodiscard]] bool is_safe_burst_paste_chunk(std::string_view chunk) noexcept {
+    if (chunk.size() < 4) return false;
+    for (char c : chunk) {
+        const auto uc = static_cast<std::uint8_t>(c);
+        if (uc == 0x1Bu || uc == 0x00u || uc == 0x1Cu || uc == 0x7Fu) return false;
+        if (uc < 0x20u && c != '\r' && c != '\n' && c != '\t') return false;
+    }
+    return true;
 }
 
 void compact_out_buffer(std::string& buf, std::size_t& off) {
@@ -171,10 +222,10 @@ void PtyShell::render_status_bar_to_buf() {
     const int used_w = utf8::display_width(clipped);
     const int pad_spaces = std::max(0, max_w - used_w);
 
-    // Use DEC DECSC (\x1b7) + disable autowrap (\x1b[?7l) + paint row + DECRC (\x1b8 restores autowrap & cursor!)
+    // Use DEC DECSC (\x1b7) + disable Origin Mode (\x1b[?6l) & autowrap (\x1b[?7l) + paint row + DECRC (\x1b8)
     std::string seq;
-    seq.reserve(clipped.size() + static_cast<std::size_t>(pad_spaces) + 64);
-    seq.append("\x1b" "7\x1b[?7l\x1b[");
+    seq.reserve(clipped.size() + static_cast<std::size_t>(pad_spaces) + 72);
+    seq.append("\x1b" "7\x1b[?6l\x1b[?7l\x1b[");
     seq.append(std::to_string(real_rows_));
     seq.append(";1H\x1b[0m\x1b[48;5;236;38;5;254m");
     seq.append(clipped);
@@ -183,6 +234,22 @@ void PtyShell::render_status_bar_to_buf() {
 
     queue_to_stdout(seq);
     status_bar_dirty_ = false;
+}
+
+void PtyShell::flush_pending_resize_sequences() {
+    if (pending_clear_row_ > 0) {
+        queue_to_stdout("\x1b" "7\x1b[?6l\x1b[" + std::to_string(pending_clear_row_) +
+                        ";1H\x1b[0m\x1b[2K\x1b" "8");
+        pending_clear_row_ = 0;
+    }
+    if (pending_decstbm_reset_) {
+        queue_to_stdout("\x1b" "7\x1b[r\x1b" "8");
+        pending_decstbm_reset_ = false;
+    }
+    if (pending_decstbm_refresh_ && reserve_row_) {
+        queue_to_stdout("\x1b" "7\x1b[1;" + std::to_string(child_rows_) + "r\x1b" "8");
+        pending_decstbm_refresh_ = false;
+    }
 }
 
 void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
@@ -213,6 +280,16 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
             } else if (ch == ']') {
                 queue_to_stdout("\x1b]");
                 child_state_ = ChildStreamState::Osc;
+                child_str_len_ = 0;
+            } else if (ch == 'P' || ch == '_' || ch == '^' || ch == 'X') {
+                queue_to_stdout("\x1b");
+                queue_to_stdout(std::string_view(&ch, 1));
+                child_state_ = ChildStreamState::Dcs;
+                child_str_len_ = 0;
+            } else if (uch >= 0x20u && uch <= 0x2Fu) {
+                // ISO-2022 multi-byte ESC sequence with intermediates (e.g. "\x1b(B")
+                child_esc_buf_.assign(1, ch);
+                child_state_ = ChildStreamState::EscIntermediate;
             } else {
                 queue_to_stdout("\x1b");
                 queue_to_stdout(std::string_view(&ch, 1));
@@ -222,11 +299,21 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
                 }
                 child_state_ = ChildStreamState::Ground;
             }
+        } else if (child_state_ == ChildStreamState::EscIntermediate) {
+            if (uch >= 0x20u && uch <= 0x2Fu && child_esc_buf_.size() < 8) {
+                child_esc_buf_.push_back(ch);
+            } else {
+                queue_to_stdout("\x1b");
+                queue_to_stdout(child_esc_buf_);
+                queue_to_stdout(std::string_view(&ch, 1));
+                child_esc_buf_.clear();
+                child_state_ = ChildStreamState::Ground;
+            }
         } else if (child_state_ == ChildStreamState::Csi) {
             if (uch >= 0x40u && uch <= 0x7Eu) {
                 // Final CSI byte reached!
-                if (ch == 'r') {
-                    // Inline rewrite DECSTBM (\x1b[...r) without extra cursor-home side effects!
+                if (ch == 'r' && is_decstbm_params(child_csi_buf_)) {
+                    // Inline rewrite genuine DECSTBM (\x1b[top;botr) without touching XTRESTORE (\x1b[?Pm r) or DECCARA!
                     append_clamped_decstbm(child_csi_buf_);
                 } else {
                     queue_to_stdout("\x1b[");
@@ -245,7 +332,8 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
                         } else if (child_csi_buf_ == "?1049" || child_csi_buf_ == "?47" ||
                                    child_csi_buf_ == "?1047") {
                             if (reserve_row) {
-                                queue_to_stdout("\x1b[1;" + std::to_string(child_rows_) + "r");
+                                // Wrap DECSTBM in DECSC/DECRC (\x1b7..\x1b8) so ?1049l's restored cursor is NOT homed to (1,1)!
+                                queue_to_stdout("\x1b" "7\x1b[1;" + std::to_string(child_rows_) + "r\x1b" "8");
                                 status_bar_dirty_ = true;
                             }
                         }
@@ -267,7 +355,8 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
             }
         } else if (child_state_ == ChildStreamState::Osc) {
             queue_to_stdout(std::string_view(&ch, 1));
-            if (uch == 0x07u) { // BEL terminates OSC
+            ++child_str_len_;
+            if (uch == 0x07u || child_str_len_ >= 16384) { // BEL terminates OSC (bounded cap prevents permanent wedge)
                 child_state_ = ChildStreamState::Ground;
             } else if (uch == 0x1Bu) {
                 child_state_ = ChildStreamState::OscEsc;
@@ -275,11 +364,30 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
         } else if (child_state_ == ChildStreamState::OscEsc) {
             queue_to_stdout(std::string_view(&ch, 1));
             child_state_ = ChildStreamState::Ground;
+        } else if (child_state_ == ChildStreamState::Dcs) {
+            queue_to_stdout(std::string_view(&ch, 1));
+            ++child_str_len_;
+            if (uch == 0x1Bu) {
+                child_state_ = ChildStreamState::DcsEsc;
+            } else if (uch == 0x07u || child_str_len_ >= 16384) {
+                child_state_ = ChildStreamState::Ground;
+            }
+        } else if (child_state_ == ChildStreamState::DcsEsc) {
+            queue_to_stdout(std::string_view(&ch, 1));
+            if (ch == '\\' || child_str_len_ >= 16384) {
+                child_state_ = ChildStreamState::Ground;
+            } else if (uch != 0x1Bu) {
+                child_state_ = ChildStreamState::Dcs;
+            }
         }
 
-        if (reserve_row && status_bar_dirty_ &&
-            child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
-            render_status_bar_to_buf();
+        if (child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
+            if (pending_clear_row_ > 0 || pending_decstbm_reset_ || pending_decstbm_refresh_) {
+                flush_pending_resize_sequences();
+            }
+            if (reserve_row && status_bar_dirty_) {
+                render_status_bar_to_buf();
+            }
         }
     }
 }
@@ -337,12 +445,30 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
                 status_bar_dirty_ = true;
             }
             std::size_t ulen = 1;
-            if ((b0 & 0xE0u) == 0xC0u) ulen = 2;
+            if ((b0 & 0xE0u) == 0xC0u && b0 >= 0xC2u) ulen = 2;
             else if ((b0 & 0xF0u) == 0xE0u) ulen = 3;
-            else if ((b0 & 0xF8u) == 0xF0u) ulen = 4;
-            if (in_pending_.size() < ulen && !timeout_expired) {
-                break; // Wait for split UTF-8 completion
+            else if ((b0 & 0xF8u) == 0xF0u && b0 <= 0xF4u) ulen = 4;
+
+            std::size_t valid_avail = 1;
+            const std::size_t check_lim = std::min(ulen, in_pending_.size());
+            while (valid_avail < check_lim &&
+                   (static_cast<std::uint8_t>(in_pending_[valid_avail]) & 0xC0u) == 0x80u) {
+                ++valid_avail;
             }
+
+            if (valid_avail < check_lim) {
+                // Ill-formed / truncated high-byte sequence followed by non-continuation (e.g. ASCII keystroke):
+                // flush only the stray high bytes so the subsequent ASCII keystroke is never swallowed!
+                esc_pending_since_ms_ = 0;
+                queue_to_child(std::string_view(in_pending_).substr(0, valid_avail));
+                in_pending_.erase(0, valid_avail);
+                continue;
+            }
+            if (in_pending_.size() < ulen && !timeout_expired) {
+                if (esc_pending_since_ms_ == 0) esc_pending_since_ms_ = monotonic_ms();
+                break; // Wait up to 25ms for split UTF-8 completion
+            }
+            esc_pending_since_ms_ = 0;
             const std::size_t take = std::min(ulen, in_pending_.size());
             queue_to_child(std::string_view(in_pending_).substr(0, take));
             in_pending_.erase(0, take);
@@ -365,7 +491,7 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
                 continue;
             }
 
-            // Check if in_pending_ is a prefix of \x1b[200~ or an incomplete CSI / SS3 sequence
+            // Check if in_pending_ is a standalone Esc
             if (in_pending_.size() == 1) {
                 if (!timeout_expired) {
                     if (esc_pending_since_ms_ == 0) esc_pending_since_ms_ = monotonic_ms();
@@ -379,6 +505,48 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
             }
 
             const char b1 = in_pending_[1];
+
+            // Handle double-ESC + CSI/SS3 (rxvt / PuTTY Alt+Arrow `\x1b\x1b[D` or `\x1b\x1bOD`)
+            if (b1 == '\x1b') {
+                if (in_pending_.size() == 2 && !timeout_expired) {
+                    if (esc_pending_since_ms_ == 0) esc_pending_since_ms_ = monotonic_ms();
+                    break;
+                }
+                if (in_pending_.size() >= 3 && (in_pending_[2] == '[' || in_pending_[2] == 'O')) {
+                    std::size_t end_idx = 3;
+                    if (in_pending_[2] == '[') {
+                        while (end_idx < in_pending_.size()) {
+                            const auto c = static_cast<std::uint8_t>(in_pending_[end_idx]);
+                            if (c >= 0x40u && c <= 0x7Eu) break;
+                            ++end_idx;
+                        }
+                    } else {
+                        end_idx = 3;
+                    }
+                    if (end_idx >= in_pending_.size()) {
+                        if (!timeout_expired && in_pending_.size() < 16) {
+                            if (esc_pending_since_ms_ == 0) esc_pending_since_ms_ = monotonic_ms();
+                            break;
+                        }
+                        end_idx = in_pending_.size() - 1;
+                    }
+                    esc_pending_since_ms_ = 0;
+                    const std::string seq = in_pending_.substr(0, end_idx + 1);
+                    in_pending_.erase(0, end_idx + 1);
+                    if (session_.state() == SessionState::Composing || session_.state() == SessionState::TempEnglish) {
+                        session_.reset_composition();
+                        status_bar_dirty_ = true;
+                    }
+                    queue_to_child(seq);
+                    continue;
+                }
+                // Genuine double-Esc: process first Esc and loop for second Esc
+                esc_pending_since_ms_ = 0;
+                in_pending_.erase(0, 1);
+                feed_ime_key(KeyEvent::special(KeyCode::Escape), "\x1b");
+                continue;
+            }
+
             if (b1 == '[') {
                 // Parse CSI: \x1b [ <params> <final 0x40..0x7E>
                 std::size_t end_idx = 2;
@@ -392,10 +560,38 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
                         if (esc_pending_since_ms_ == 0) esc_pending_since_ms_ = monotonic_ms();
                         break;
                     }
-                    // Timed out incomplete CSI — flush raw Esc
                     esc_pending_since_ms_ = 0;
-                    in_pending_.erase(0, 1);
-                    feed_ime_key(KeyEvent::special(KeyCode::Escape), "\x1b");
+                    if (in_pending_.size() == 2) {
+                        // User pressed Alt+[ (`\x1b[`): dispatch as Alt+[ instead of leaking '[' as Chinese '【'!
+                        in_pending_.erase(0, 2);
+                        feed_ime_key(KeyEvent::ascii('[', kModAlt), "\x1b[");
+                        continue;
+                    }
+                    // Overlong/incomplete CSI: forward raw bytes untouched
+                    queue_to_child(in_pending_);
+                    in_pending_.clear();
+                    continue;
+                }
+
+                // Classic X10 / xterm2 mouse packet (`\x1b[M<cb><cx><cy>`, 6 bytes total — CentOS 7 Vim 7.4 default!)
+                if (end_idx == 2 && in_pending_[2] == 'M') {
+                    if (in_pending_.size() < 6) {
+                        if (!timeout_expired) {
+                            if (esc_pending_since_ms_ == 0) esc_pending_since_ms_ = monotonic_ms();
+                            break;
+                        }
+                        esc_pending_since_ms_ = 0;
+                        queue_to_child(in_pending_);
+                        in_pending_.clear();
+                        continue;
+                    }
+                    esc_pending_since_ms_ = 0;
+                    if (session_.state() == SessionState::Composing || session_.state() == SessionState::TempEnglish) {
+                        session_.reset_composition();
+                        status_bar_dirty_ = true;
+                    }
+                    queue_to_child(std::string_view(in_pending_).substr(0, 6));
+                    in_pending_.erase(0, 6);
                     continue;
                 }
 
@@ -405,20 +601,49 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
 
                 const char final_c = seq.back();
                 const std::string_view params(seq.data() + 2, seq.size() - 3);
+                const std::uint8_t csi_mods = parse_csi_cursor_mods(params);
 
-                if (final_c == 'A') { feed_ime_key(KeyEvent::special(KeyCode::Up), seq); continue; }
-                if (final_c == 'B') { feed_ime_key(KeyEvent::special(KeyCode::Down), seq); continue; }
-                if (final_c == 'C') { feed_ime_key(KeyEvent::special(KeyCode::Right), seq); continue; }
-                if (final_c == 'D') { feed_ime_key(KeyEvent::special(KeyCode::Left), seq); continue; }
-                if (final_c == 'H') { feed_ime_key(KeyEvent::special(KeyCode::Home), seq); continue; }
-                if (final_c == 'F') { feed_ime_key(KeyEvent::special(KeyCode::End), seq); continue; }
+                if (final_c == 'A') { feed_ime_key(KeyEvent::special(KeyCode::Up, csi_mods), seq); continue; }
+                if (final_c == 'B') { feed_ime_key(KeyEvent::special(KeyCode::Down, csi_mods), seq); continue; }
+                if (final_c == 'C') { feed_ime_key(KeyEvent::special(KeyCode::Right, csi_mods), seq); continue; }
+                if (final_c == 'D') { feed_ime_key(KeyEvent::special(KeyCode::Left, csi_mods), seq); continue; }
+                if (final_c == 'H') { feed_ime_key(KeyEvent::special(KeyCode::Home, csi_mods), seq); continue; }
+                if (final_c == 'F') { feed_ime_key(KeyEvent::special(KeyCode::End, csi_mods), seq); continue; }
+
+                // CSI-u (`\x1b[<cp>;<mod>u`) keyboard protocol (e.g. Ctrl+1..9 `\x1b[49;5u`, Ctrl+Space `\x1b[32;5u`)
+                if (final_c == 'u') {
+                    const auto semi = params.find(';');
+                    if (semi != std::string_view::npos) {
+                        const long cp = std::strtol(std::string(params.substr(0, semi)).c_str(), nullptr, 10);
+                        const long mp = std::strtol(std::string(params.substr(semi + 1)).c_str(), nullptr, 10);
+                        if (cp >= 0x20 && cp <= 0x7E && mp >= 1 && mp <= 16) {
+                            feed_ime_key(KeyEvent::ascii(static_cast<char>(cp), decode_xterm_mod_param(static_cast<int>(mp))), seq);
+                            continue;
+                        }
+                    }
+                }
+
                 if (final_c == '~') {
-                    if (params == "5") { feed_ime_key(KeyEvent::special(KeyCode::PageUp), seq); continue; }
-                    if (params == "6") { feed_ime_key(KeyEvent::special(KeyCode::PageDown), seq); continue; }
-                    if (params == "3") { feed_ime_key(KeyEvent::special(KeyCode::Delete), seq); continue; }
-                    if (params == "3;5") { feed_ime_key(KeyEvent::special(KeyCode::Delete, kModCtrl), seq); continue; }
-                    if (params == "1" || params == "7") { feed_ime_key(KeyEvent::special(KeyCode::Home), seq); continue; }
-                    if (params == "4" || params == "8") { feed_ime_key(KeyEvent::special(KeyCode::End), seq); continue; }
+                    const auto semi = params.find(';');
+                    const std::string_view first_p = (semi == std::string_view::npos) ? params : params.substr(0, semi);
+                    // Xterm modifyOtherKeys (`\x1b[27;<mod>;<cp>~`)
+                    if (first_p == "27" && semi != std::string_view::npos) {
+                        const std::string_view rest = params.substr(semi + 1);
+                        const auto semi2 = rest.find(';');
+                        if (semi2 != std::string_view::npos) {
+                            const long mp = std::strtol(std::string(rest.substr(0, semi2)).c_str(), nullptr, 10);
+                            const long cp = std::strtol(std::string(rest.substr(semi2 + 1)).c_str(), nullptr, 10);
+                            if (cp >= 0x20 && cp <= 0x7E && mp >= 1 && mp <= 16) {
+                                feed_ime_key(KeyEvent::ascii(static_cast<char>(cp), decode_xterm_mod_param(static_cast<int>(mp))), seq);
+                                continue;
+                            }
+                        }
+                    }
+                    if (first_p == "5") { feed_ime_key(KeyEvent::special(KeyCode::PageUp, csi_mods), seq); continue; }
+                    if (first_p == "6") { feed_ime_key(KeyEvent::special(KeyCode::PageDown, csi_mods), seq); continue; }
+                    if (first_p == "3") { feed_ime_key(KeyEvent::special(KeyCode::Delete, csi_mods), seq); continue; }
+                    if (first_p == "1" || first_p == "7") { feed_ime_key(KeyEvent::special(KeyCode::Home, csi_mods), seq); continue; }
+                    if (first_p == "4" || first_p == "8") { feed_ime_key(KeyEvent::special(KeyCode::End, csi_mods), seq); continue; }
                 }
                 // Unrecognized CSI sequence — forward untouched
                 queue_to_child(seq);
@@ -477,8 +702,17 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
             continue;
         }
         if (b0 < 0x20u) {
-            // Ctrl+A..Ctrl+Z (e.g. Ctrl+C = 0x03, Ctrl+D = 0x04, Ctrl+L = 0x0C)
-            const char base = static_cast<char>('a' + (b0 - 1));
+            // Ctrl+A..Ctrl+Z (0x01..0x1A) or Ctrl+] / Ctrl+^ / Ctrl+_ (0x1D..0x1F)
+            char base = '?';
+            if (b0 >= 0x01u && b0 <= 0x1Au) {
+                base = static_cast<char>('a' + (b0 - 1));
+            } else if (b0 == 0x1Du) {
+                base = ']';
+            } else if (b0 == 0x1Eu) {
+                base = '^';
+            } else if (b0 == 0x1Fu) {
+                base = '_';
+            }
             feed_ime_key(KeyEvent::ascii(base, kModCtrl), std::string_view(&ch, 1));
             continue;
         }
@@ -505,6 +739,20 @@ int PtyShell::run(const PtyShellOptions& opts) {
 
     update_window_size(master_fd, in_fd, out_fd, opts.reserve_status_row);
 
+    // Self-pipe for zero-TOCTOU async-signal-safe poll() wakeup (Linux 1.0 pipe + fcntl, nr < 314)
+    int sig_pipe[2]{-1, -1};
+    if (::pipe(sig_pipe) == 0) {
+        for (int pfd : sig_pipe) {
+            const int fd_fl = ::fcntl(pfd, F_GETFD, 0);
+            if (fd_fl >= 0) (void)::fcntl(pfd, F_SETFD, fd_fl | FD_CLOEXEC);
+            const int st_fl = ::fcntl(pfd, F_GETFL, 0);
+            if (st_fl >= 0) (void)::fcntl(pfd, F_SETFL, st_fl | O_NONBLOCK);
+        }
+    }
+    g_pty_sigwinch = 0;
+    g_pty_term_sig = 0;
+    g_pty_sig_write_fd = sig_pipe[1];
+
     // Put outer terminal into raw mode if `in_fd` is a TTY (without touching O_NONBLOCK!)
     struct termios orig_termios{};
     const bool outer_is_tty = (::isatty(in_fd) == 1 && ::tcgetattr(in_fd, &orig_termios) == 0);
@@ -516,16 +764,37 @@ int PtyShell::run(const PtyShellOptions& opts) {
         (void)::tcsetattr(in_fd, TCSANOW, &raw);
     }
 
-    struct sigaction sa_winch{}, old_winch{};
-    sa_winch.sa_handler = handle_sigwinch;
-    sigemptyset(&sa_winch.sa_mask);
-    sa_winch.sa_flags = SA_RESTART;
-    (void)::sigaction(SIGWINCH, &sa_winch, &old_winch);
+    struct sigaction sa_ign{}, old_pipe{};
+    sa_ign.sa_handler = SIG_IGN;
+    sigemptyset(&sa_ign.sa_mask);
+    (void)::sigaction(SIGPIPE, &sa_ign, &old_pipe);
+
+    struct sigaction sa_pty{}, old_winch{}, old_term{}, old_hup{}, old_int{}, old_quit{};
+    sa_pty.sa_handler = handle_pty_signal;
+    sigemptyset(&sa_pty.sa_mask);
+    sa_pty.sa_flags = 0;
+    (void)::sigaction(SIGWINCH, &sa_pty, &old_winch);
+    (void)::sigaction(SIGTERM, &sa_pty, &old_term);
+    (void)::sigaction(SIGHUP, &sa_pty, &old_hup);
+    (void)::sigaction(SIGINT, &sa_pty, &old_int);
+    (void)::sigaction(SIGQUIT, &sa_pty, &old_quit);
+
+    auto restore_signals_and_pipe = [&]() noexcept {
+        g_pty_sig_write_fd = -1;
+        (void)::sigaction(SIGWINCH, &old_winch, nullptr);
+        (void)::sigaction(SIGTERM, &old_term, nullptr);
+        (void)::sigaction(SIGHUP, &old_hup, nullptr);
+        (void)::sigaction(SIGINT, &old_int, nullptr);
+        (void)::sigaction(SIGQUIT, &old_quit, nullptr);
+        (void)::sigaction(SIGPIPE, &old_pipe, nullptr);
+        if (sig_pipe[0] >= 0) { ::close(sig_pipe[0]); sig_pipe[0] = -1; }
+        if (sig_pipe[1] >= 0) { ::close(sig_pipe[1]); sig_pipe[1] = -1; }
+    };
 
     const pid_t child_pid = ::fork();
     if (child_pid < 0) {
         if (outer_is_tty) (void)::tcsetattr(in_fd, TCSANOW, &orig_termios);
-        (void)::sigaction(SIGWINCH, &old_winch, nullptr);
+        restore_signals_and_pipe();
         ::close(master_fd);
         return 1;
     }
@@ -533,6 +802,8 @@ int PtyShell::run(const PtyShellOptions& opts) {
     if (child_pid == 0) {
         // Child process: reset signal handlers & mask, acquire controlling TTY, and exec
         ::close(master_fd);
+        if (sig_pipe[0] >= 0) ::close(sig_pipe[0]);
+        if (sig_pipe[1] >= 0) ::close(sig_pipe[1]);
 
         const int sigs[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGPIPE, SIGCHLD, SIGWINCH, SIGTSTP, SIGTTIN, SIGTTOU};
         for (int s : sigs) {
@@ -589,14 +860,38 @@ int PtyShell::run(const PtyShellOptions& opts) {
     bool child_pty_open = true;
     constexpr std::size_t kBackpressureLimit = 65536;
 
+    int caught_term_sig = 0;
+
     while (child_pty_open || (to_stdout_off_ < to_stdout_buf_.size())) {
+        if (g_pty_term_sig != 0) {
+            caught_term_sig = static_cast<int>(g_pty_term_sig);
+            g_pty_term_sig = 0;
+            if (::kill(-child_pid, caught_term_sig) != 0) {
+                (void)::kill(child_pid, caught_term_sig);
+            }
+            break;
+        }
+
         if (g_pty_sigwinch != 0) {
             g_pty_sigwinch = 0;
+            const int prev_real_rows = real_rows_;
+            const bool was_reserved = reserve_row_;
             update_window_size(master_fd, in_fd, out_fd, opts.reserve_status_row);
-            if (reserve_row_) {
+
+            if (was_reserved && (prev_real_rows != real_rows_ || !reserve_row_)) {
+                pending_clear_row_ = prev_real_rows;
+            }
+            if (was_reserved && !reserve_row_) {
+                pending_decstbm_reset_ = true;
+                pending_decstbm_refresh_ = false;
+            } else if (reserve_row_) {
+                pending_decstbm_refresh_ = true;
                 status_bar_dirty_ = true;
-                if (child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
-                    queue_to_stdout("\x1b" "7\x1b[1;" + std::to_string(child_rows_) + "r\x1b" "8");
+            }
+
+            if (child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
+                flush_pending_resize_sequences();
+                if (reserve_row_ && status_bar_dirty_) {
                     render_status_bar_to_buf();
                 }
             }
@@ -605,20 +900,25 @@ int PtyShell::run(const PtyShellOptions& opts) {
         const std::size_t pending_to_child = to_child_buf_.size() - to_child_off_;
         const std::size_t pending_to_stdout = to_stdout_buf_.size() - to_stdout_off_;
 
-        struct pollfd pfds[3]{};
+        struct pollfd pfds[4]{};
         // Slot 0: outer_in_fd (read user keystrokes when to_child_buf < 64KB backpressure cap)
         pfds[0].fd = (outer_in_open && child_pty_open && pending_to_child < kBackpressureLimit) ? in_fd : -1;
         pfds[0].events = POLLIN;
 
-        // Slot 1: master_fd (read child output when to_stdout_buf < 64KB; write pending to_child_buf)
-        pfds[1].fd = child_pty_open ? master_fd : -1;
-        pfds[1].events = static_cast<short>(
+        // Slot 1: master_fd (disable fd when events == 0 so unmasked POLLHUP never causes 100% CPU spin under backpressure!)
+        const short master_events = static_cast<short>(
             ((pending_to_stdout < kBackpressureLimit) ? POLLIN : 0) |
             ((pending_to_child > 0) ? POLLOUT : 0));
+        pfds[1].fd = (child_pty_open && master_events != 0) ? master_fd : -1;
+        pfds[1].events = master_events;
 
         // Slot 2: outer_out_fd (flush pending to_stdout_buf in <= 4096B non-blocking chunks)
         pfds[2].fd = (pending_to_stdout > 0) ? out_fd : -1;
         pfds[2].events = POLLOUT;
+
+        // Slot 3: signal self-pipe (zero-latency SIGWINCH / termination wakeup)
+        pfds[3].fd = sig_pipe[0];
+        pfds[3].events = POLLIN;
 
         int timeout_ms = 2000;
         if (esc_pending_since_ms_ != 0) {
@@ -628,10 +928,15 @@ int PtyShell::run(const PtyShellOptions& opts) {
             timeout_ms = 500;
         }
 
-        const int prc = ::poll(pfds, 3, timeout_ms);
+        const int prc = ::poll(pfds, 4, timeout_ms);
         if (prc < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+
+        if (pfds[3].fd >= 0 && (pfds[3].revents & POLLIN) != 0) {
+            char drain[64];
+            while (::read(sig_pipe[0], drain, sizeof(drain)) > 0) {}
         }
 
         // 1. Flush pending bytes to outer_out_fd (max 4096B per POLLOUT ready wakeup so non-O_NONBLOCK fd never blocks!)
@@ -696,11 +1001,16 @@ int PtyShell::run(const PtyShellOptions& opts) {
             const ssize_t nr = ::read(in_fd, ibuf, sizeof(ibuf));
             if (nr > 0) {
                 const std::string_view chunk(ibuf, static_cast<std::size_t>(nr));
-                // Raw ASCII burst paste detector: if IdleChinese, no pending ESC, and single read >= 4 non-ESC bytes,
+                // Raw ASCII burst paste detector: if IdleChinese, no pending ESC, and all bytes are safe printable/newline burst bytes,
                 // pass burst straight through untouched so pasting URLs/code over SSH never triggers Chinese conversion!
                 if (in_pending_.empty() && !in_bracketed_paste_ &&
                     session_.state() == SessionState::IdleChinese &&
-                    chunk.size() >= 4 && chunk[0] != '\x1b' && chunk[0] != '\0' && chunk[0] != '\x1c') {
+                    is_safe_burst_paste_chunk(chunk)) {
+                    if (chunk.back() >= '0' && chunk.back() <= '9') {
+                        (void)session_.process_key(KeyEvent::ascii(chunk.back()));
+                    } else {
+                        session_.reset_composition();
+                    }
                     queue_to_child(chunk);
                 } else {
                     in_pending_.append(chunk);
@@ -720,10 +1030,10 @@ int PtyShell::run(const PtyShellOptions& opts) {
         (void)user_dict_.flush_if_due(monotonic_ms(), 3000);
     }
 
-    // Restore outer terminal state cleanly
+    // Restore outer terminal state cleanly (SIGPIPE is ignored so broken pipe never aborts cleanup!)
     if (reserve_row_) {
         const std::string cleanup =
-            "\x1b" "7\x1b[" + std::to_string(real_rows_) + ";1H\x1b[2K\x1b[1;" +
+            "\x1b" "7\x1b[?6l\x1b[" + std::to_string(real_rows_) + ";1H\x1b[0m\x1b[2K\x1b[1;" +
             std::to_string(real_rows_) + "r\x1b" "8\x1b[?7h\x1b[?25h\x1b[?2004l";
         (void)::write(out_fd, cleanup.data(), cleanup.size());
     } else if (outer_is_tty) {
@@ -734,13 +1044,17 @@ int PtyShell::run(const PtyShellOptions& opts) {
     if (outer_is_tty) {
         (void)::tcsetattr(in_fd, TCSANOW, &orig_termios);
     }
-    (void)::sigaction(SIGWINCH, &old_winch, nullptr);
+    // Closing master_fd automatically delivers kernel SIGHUP to child's controlling TTY foreground group
     ::close(master_fd);
     (void)user_dict_.flush();
+    restore_signals_and_pipe();
 
     int wstatus = 0;
     while (::waitpid(child_pid, &wstatus, 0) < 0) {
         if (errno != EINTR) break;
+    }
+    if (caught_term_sig != 0) {
+        return 128 + caught_term_sig;
     }
     if (WIFEXITED(wstatus)) {
         return WEXITSTATUS(wstatus);

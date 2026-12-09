@@ -2,9 +2,11 @@
 #include "core/decoder.hpp"
 #include "core/ime_session.hpp"
 #include "core/platform_nosudo.hpp"
+#include "core/utf8.hpp"
 #include "frontend/xim/x11_wire.hpp"
 
 #include <cstdlib>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <sys/utsname.h>
@@ -41,6 +43,22 @@ std::string json_escape(std::string_view s) {
     return out;
 }
 
+bool parse_hex4(std::string_view s, std::size_t pos, std::uint16_t& out) noexcept {
+    if (pos + 4 > s.size()) return false;
+    std::uint16_t val = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const char c = s[pos + i];
+        std::uint16_t nib = 0;
+        if (c >= '0' && c <= '9') nib = static_cast<std::uint16_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') nib = static_cast<std::uint16_t>(10 + (c - 'a'));
+        else if (c >= 'A' && c <= 'F') nib = static_cast<std::uint16_t>(10 + (c - 'A'));
+        else return false;
+        val = static_cast<std::uint16_t>((val << 4) | nib);
+    }
+    out = val;
+    return true;
+}
+
 // Minimal zero-dependency JSON string field extractor for `flypy pipe`
 // Ensures `"field"` is followed by `:` (so `"op":"keys","keys":"..."` never matches the value `"keys"`!)
 std::string extract_json_string(std::string_view json, std::string_view field_name) {
@@ -68,11 +86,35 @@ std::string extract_json_string(std::string_view json, std::string_view field_na
             if (json[pos] == '\\' && pos + 1 < json.size()) {
                 ++pos;
                 switch (json[pos]) {
+                    case 'b': val.push_back('\b'); break;
+                    case 'f': val.push_back('\f'); break;
                     case 'n': val.push_back('\n'); break;
                     case 'r': val.push_back('\r'); break;
                     case 't': val.push_back('\t'); break;
                     case '"': val.push_back('"'); break;
+                    case '/': val.push_back('/'); break;
                     case '\\': val.push_back('\\'); break;
+                    case 'u': {
+                        std::uint16_t u1 = 0;
+                        if (parse_hex4(json, pos + 1, u1)) {
+                            pos += 4;
+                            char32_t cp = u1;
+                            if (u1 >= 0xD800u && u1 <= 0xDBFFu &&
+                                pos + 6 < json.size() && json[pos + 1] == '\\' && json[pos + 2] == 'u') {
+                                std::uint16_t u2 = 0;
+                                if (parse_hex4(json, pos + 3, u2) && u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+                                    cp = 0x10000u +
+                                         ((static_cast<char32_t>(u1 - 0xD800u) << 10) |
+                                          static_cast<char32_t>(u2 - 0xDC00u));
+                                    pos += 6;
+                                }
+                            }
+                            val.append(utf8::encode_one(cp));
+                        } else {
+                            val.push_back('u');
+                        }
+                        break;
+                    }
                     default: val.push_back(json[pos]); break;
                 }
             } else {
@@ -85,7 +127,7 @@ std::string extract_json_string(std::string_view json, std::string_view field_na
     return {};
 }
 
-KeyEvent parse_named_key(std::string_view k) {
+std::optional<KeyEvent> parse_named_key(std::string_view k) {
     if (k == "Backspace" || k == "BS") return KeyEvent::special(KeyCode::Backspace);
     if (k == "Delete" || k == "Del") return KeyEvent::special(KeyCode::Delete);
     if (k == "Ctrl+Delete") return KeyEvent::special(KeyCode::Delete, kModCtrl);
@@ -96,13 +138,73 @@ KeyEvent parse_named_key(std::string_view k) {
     if (k == "Down") return KeyEvent::special(KeyCode::Down);
     if (k == "Left") return KeyEvent::special(KeyCode::Left);
     if (k == "Right") return KeyEvent::special(KeyCode::Right);
+    if (k == "Home") return KeyEvent::special(KeyCode::Home);
+    if (k == "End") return KeyEvent::special(KeyCode::End);
     if (k == "PageUp" || k == "PgUp") return KeyEvent::special(KeyCode::PageUp);
     if (k == "PageDown" || k == "PgDn") return KeyEvent::special(KeyCode::PageDown);
     if (k == "Shift" || k == "ShiftTap") return KeyEvent::special(KeyCode::ShiftTap);
-    if (k == "Ctrl+Space" || k == "Toggle") return KeyEvent::special(KeyCode::ToggleMode);
+    if (k == "Ctrl+Space" || k == "Ctrl+\\" || k == "Toggle") return KeyEvent::special(KeyCode::ToggleMode);
     if (k == "Space") return KeyEvent::ascii(' ');
-    if (k.size() == 1) return KeyEvent::ascii(k[0]);
-    return KeyEvent::special(KeyCode::Escape);
+    if (k.size() == 6 && k.starts_with("Ctrl+") && k[5] >= '1' && k[5] <= '9') {
+        return KeyEvent::ascii(k[5], kModCtrl);
+    }
+    if (k.size() == 1) {
+        const auto uc = static_cast<std::uint8_t>(k[0]);
+        if (uc >= 0x20u && uc <= 0x7Eu) {
+            return KeyEvent::ascii(k[0]);
+        }
+    }
+    return std::nullopt;
+}
+
+void feed_byte_sequence(ImeSession& session, std::string_view seq,
+                        std::string& total_committed, bool& last_handled) {
+    for (std::size_t i = 0; i < seq.size();) {
+        const char c = seq[i];
+        const auto uc = static_cast<std::uint8_t>(c);
+        if (uc >= 0x20u && uc <= 0x7Eu) {
+            const auto r = session.process_key(KeyEvent::ascii(c));
+            last_handled = r.handled;
+            if (!r.committed_text.empty()) {
+                total_committed.append(r.committed_text);
+            } else if (!r.handled) {
+                total_committed.push_back(c);
+            }
+            ++i;
+            continue;
+        }
+        std::optional<KeyEvent> sev;
+        if (c == '\b' || uc == 0x7Fu) sev = KeyEvent::special(KeyCode::Backspace);
+        else if (c == '\n' || c == '\r') sev = KeyEvent::special(KeyCode::Enter);
+        else if (c == '\t') sev = KeyEvent::special(KeyCode::Tab);
+        else if (c == '\x1b') sev = KeyEvent::special(KeyCode::Escape);
+        else if (c == '\0' || c == '\x1c') sev = KeyEvent::special(KeyCode::ToggleMode);
+
+        if (sev.has_value()) {
+            const auto r = session.process_key(*sev);
+            last_handled = r.handled;
+            if (!r.committed_text.empty()) {
+                total_committed.append(r.committed_text);
+            } else if (!r.handled) {
+                total_committed.push_back(c);
+            }
+            ++i;
+            continue;
+        }
+
+        // Non-ASCII UTF-8 or other control bytes: flush/reset active composition and pass through intact
+        if (session.state() == SessionState::Composing || session.state() == SessionState::TempEnglish) {
+            const auto pv = session.current_preedit_view();
+            total_committed.append(pv.selected_prefix);
+            for (char rc : pv.segmented_code) {
+                if (rc != '\'') total_committed.push_back(rc);
+            }
+            session.reset_composition();
+        }
+        last_handled = false;
+        total_committed.push_back(c);
+        ++i;
+    }
 }
 
 void write_session_json(std::ostream& out, const ImeSession& session,
@@ -132,7 +234,6 @@ int CliRunner::run_repl(const SystemDictionary& sys_dict,
                         std::istream& in,
                         std::ostream& out) {
     ImeSession session(sys_dict, &user_dict, config);
-    BigramBeamDecoder decoder(sys_dict, &user_dict);
 
     out << "Flypy C++23 Xiaohe Shuangpin Interactive REPL\n"
         << "  Type shuangpin lines (e.g. 'xnheulpb ', 'pcdekk ', 'xhup ') to simulate keystrokes,\n"
@@ -142,6 +243,7 @@ int CliRunner::run_repl(const SystemDictionary& sys_dict,
     while (true) {
         out << (session.is_chinese_mode() ? "[鹤|中]> " : "[鹤|英]> ") << std::flush;
         if (!std::getline(in, line)) break;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line == ":quit" || line == ":exit") break;
         if (line == ":toggle") {
             (void)session.process_key(KeyEvent::special(KeyCode::ToggleMode));
@@ -157,14 +259,8 @@ int CliRunner::run_repl(const SystemDictionary& sys_dict,
         }
 
         std::string total_committed;
-        for (char c : line) {
-            const ProcessResult r = session.process_key(KeyEvent::ascii(c));
-            if (!r.committed_text.empty()) {
-                total_committed.append(r.committed_text);
-            } else if (!r.handled) {
-                total_committed.push_back(c);
-            }
-        }
+        bool last_handled = false;
+        feed_byte_sequence(session, line, total_committed, last_handled);
         if (!total_committed.empty()) {
             out << "  Committed: " << total_committed << "\n";
         }
@@ -193,14 +289,24 @@ int CliRunner::run_pipe(const SystemDictionary& sys_dict,
     ImeSession session(sys_dict, &user_dict, config);
     BigramBeamDecoder decoder(sys_dict, &user_dict);
 
+    DecodeContext pipe_dctx;
+    pipe_dctx.enable_abbrev = config.enable_abbrev;
+
     std::string line;
     while (std::getline(in, line)) {
-        if (line.empty()) continue;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        std::string_view trimmed(line);
+        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+            trimmed.remove_prefix(1);
+        }
+        if (trimmed.empty()) continue;
 
         // Support both JSON commands `{"op":...}` and simple plain-text shuangpin code lines
-        if (line.front() != '{') {
-            const auto cands = decoder.decode(line);
-            out << "{\"ok\":true,\"code\":\"" << json_escape(line) << "\",\"candidates\":[";
+        if (trimmed.front() != '{') {
+            const auto cands = decoder.decode(trimmed, pipe_dctx);
+            out << "{\"ok\":true,\"code\":\"" << json_escape(trimmed) << "\",\"candidates\":[";
             const std::size_t n = std::min<std::size_t>(cands.size(), 10);
             for (std::size_t i = 0; i < n; ++i) {
                 if (i > 0) out << ',';
@@ -211,7 +317,7 @@ int CliRunner::run_pipe(const SystemDictionary& sys_dict,
             continue;
         }
 
-        const std::string op = extract_json_string(line, "op");
+        const std::string op = extract_json_string(trimmed, "op");
         if (op == "quit") {
             out << "{\"ok\":true,\"bye\":true}\n";
             out.flush();
@@ -228,30 +334,28 @@ int CliRunner::run_pipe(const SystemDictionary& sys_dict,
             continue;
         }
         if (op == "key") {
-            const std::string k = extract_json_string(line, "key");
-            const auto r = session.process_key(parse_named_key(k));
+            const std::string k = extract_json_string(trimmed, "key");
+            const auto kev = parse_named_key(k);
+            if (!kev.has_value()) {
+                out << "{\"ok\":false,\"error\":\"unknown key\"}\n";
+                out.flush();
+                continue;
+            }
+            const auto r = session.process_key(*kev);
             write_session_json(out, session, r.handled, r.committed_text);
             continue;
         }
         if (op == "keys") {
-            const std::string ks = extract_json_string(line, "keys");
+            const std::string ks = extract_json_string(trimmed, "keys");
             std::string committed;
             bool last_handled = false;
-            for (char c : ks) {
-                const auto r = session.process_key(KeyEvent::ascii(c));
-                last_handled = r.handled;
-                if (!r.committed_text.empty()) {
-                    committed.append(r.committed_text);
-                } else if (!r.handled) {
-                    committed.push_back(c);
-                }
-            }
+            feed_byte_sequence(session, ks, committed, last_handled);
             write_session_json(out, session, last_handled, committed);
             continue;
         }
         if (op == "decode") {
-            const std::string code = extract_json_string(line, "code");
-            const auto cands = decoder.decode(code);
+            const std::string code = extract_json_string(trimmed, "code");
+            const auto cands = decoder.decode(code, pipe_dctx);
             out << "{\"ok\":true,\"code\":\"" << json_escape(code) << "\",\"candidates\":[";
             const std::size_t n = std::min<std::size_t>(cands.size(), 15);
             for (std::size_t i = 0; i < n; ++i) {
@@ -263,12 +367,13 @@ int CliRunner::run_pipe(const SystemDictionary& sys_dict,
             continue;
         }
         if (op == "query") {
-            const std::string text = extract_json_string(line, "text");
+            const std::string text = extract_json_string(trimmed, "text");
             const auto exp = decoder.explain_query(text);
             out << "{\"ok\":true,\"input\":\"" << json_escape(exp.input) << "\""
                 << ",\"pinyin\":\"" << json_escape(exp.summary_pinyin) << "\""
                 << ",\"flypy\":\"" << json_escape(exp.summary_flypy) << "\""
-                << ",\"abbrev\":\"" << json_escape(exp.summary_abbrev) << "\"}\n";
+                << ",\"abbrev\":\"" << json_escape(exp.summary_abbrev) << "\""
+                << ",\"mnemonic\":\"" << json_escape(exp.summary_mnemonic) << "\"}\n";
             out.flush();
             continue;
         }
@@ -307,6 +412,9 @@ int CliRunner::run_query(const SystemDictionary& sys_dict,
             out << "  (连打: " << continuous << ")";
         }
         out << "\n";
+    }
+    if (!exp.summary_mnemonic.empty()) {
+        out << "键位口诀: " << exp.summary_mnemonic << "\n";
     }
     if (exp.summary_abbrev.size() >= 2) {
         out << "声母简拼: " << exp.summary_abbrev << "\n";
@@ -352,8 +460,8 @@ int CliRunner::run_doctor(const SystemDictionary& sys_dict,
     const std::string home = get_home_dir();
     const std::string cfg_dir = get_xdg_config_dir();
     const std::string data_dir = get_xdg_data_dir();
-    const bool cfg_ok = ensure_dir_recursive(cfg_dir);
-    const bool data_ok = ensure_dir_recursive(data_dir);
+    const bool cfg_ok = ensure_dir_recursive(cfg_dir) && (::access(cfg_dir.c_str(), W_OK | X_OK) == 0);
+    const bool data_ok = ensure_dir_recursive(data_dir) && (::access(data_dir.c_str(), W_OK | X_OK) == 0);
 
     out << "=== Flypy Xiaohe Shuangpin Environment Doctor ===\n";
     out << "[System]   OS: " << uts.sysname << " " << uts.release << " (" << uts.machine << ")\n";
@@ -394,7 +502,7 @@ int CliRunner::run_doctor(const SystemDictionary& sys_dict,
         << "2. CentOS 7 X11 Desktop / VNC / ssh -X:\n"
         << "     flypy xim &\n"
         << "     export XMODIFIERS=\"@im=flypy\" GTK_IM_MODULE=xim QT_IM_MODULE=xim\n";
-    return (sys_dict.is_loaded() && font_engine.has_fallback() && data_ok) ? 0 : 1;
+    return (sys_dict.is_loaded() && font_engine.has_fallback() && cfg_ok && data_ok) ? 0 : 1;
 }
 
 } // namespace flypy

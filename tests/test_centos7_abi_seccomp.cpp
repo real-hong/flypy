@@ -1,14 +1,19 @@
 #include "test_framework.hpp"
+#include "core/platform_nosudo.hpp"
 
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <string>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -40,20 +45,27 @@ exec_under_centos7_linux310_seccomp(const std::vector<std::string>& args,
         }
 
         // BPF program simulating CentOS 7 Linux 3.10.0 syscall table:
-        //   1. Validate arch == AUDIT_ARCH_X86_64
-        //   2. Load syscall nr
+        //   1. Validate arch == AUDIT_ARCH_X86_64 (using Linux 3.5+ SECCOMP_RET_KILL for CentOS 7 header compat)
+        //   2. Reject x32 ABI syscalls (nr >= 0x40000000)
         //   3. If nr == 59 (__NR_execve), ALLOW
         //   4. If nr >= 314 (all post-Linux-3.10 syscalls: rseq, getrandom, statx, clone3,
         //      openat2, close_range, faccessat2, fchmodat2, memfd_create, etc.), return ERRNO(ENOSYS)!
-        //   5. Otherwise ALLOW
+        //   5. If nr == 16 (__NR_ioctl) and request == 0x5441 (Linux 4.13+ TIOCGPTPEER), return ERRNO(ENOSYS)!
+        //   6. Otherwise ALLOW
         struct sock_filter filter[] = {
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL),
 
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 59 /* __NR_execve */, 2, 0),
-            BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 314, 0, 1),
+            BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL),
+
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 59 /* __NR_execve */, 5, 0),
+            BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 314, 3, 0),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 16 /* __NR_ioctl */, 0, 3),
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5441u /* TIOCGPTPEER */, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         };
@@ -141,10 +153,117 @@ FLYPY_TEST(CentOS7AbiSeccomp, PreExecveLinux310SyscallEnvelopeFullWorkflow) {
     }
 
     // 4. Test `/dev/ptmx` PTY allocation (`TIOCSPTLCK` + `TIOCGPTN`, no `TIOCGPTPEER`) under Linux 3.10
+    //    (both `--no-status-bar` and active status-bar self-pipe / DECSTBM mode!)
     {
         const auto [rc, out] = exec_under_centos7_linux310_seccomp(
             {"shell", "--no-status-bar", "--", "/bin/echo", "CENTOS7_PTY_310_OK"});
         ASSERT_EQ(rc, 0);
         EXPECT_NE(out.find("CENTOS7_PTY_310_OK"), std::string::npos);
+
+        const auto [rc2, out2] = exec_under_centos7_linux310_seccomp(
+            {"shell", "--", "/bin/echo", "CENTOS7_STATUSBAR_310_OK"});
+        ASSERT_EQ(rc2, 0);
+        EXPECT_NE(out2.find("CENTOS7_STATUSBAR_310_OK"), std::string::npos);
     }
+}
+
+FLYPY_TEST(CentOS7AbiSeccomp, PlatformNosudoHomeXdgEnsureDirHostsAndEndianness) {
+    using namespace flypy;
+
+    // Save current env vars and restore on exit
+    auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+        const char* v = std::getenv(k);
+        return (v != nullptr) ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string{});
+    };
+    auto restore_env = [](const char* k, const std::pair<bool, std::string>& s) {
+        if (s.first) ::setenv(k, s.second.c_str(), 1);
+        else ::unsetenv(k);
+    };
+    const auto old_home = save_env("HOME");
+    const auto old_xcfg = save_env("XDG_CONFIG_HOME");
+    const auto old_xdat = save_env("XDG_DATA_HOME");
+
+    // 1. XDG Base Directory Specification: absolute paths accepted, empty & relative paths rejected (M14)
+    ::setenv("HOME", "/tmp/flypy_fake_home", 1);
+    EXPECT_EQ(get_home_dir(), "/tmp/flypy_fake_home");
+
+    ::setenv("XDG_CONFIG_HOME", "/tmp/flypy_abs_cfg", 1);
+    ::setenv("XDG_DATA_HOME", "/tmp/flypy_abs_dat", 1);
+    EXPECT_EQ(get_xdg_config_dir(), "/tmp/flypy_abs_cfg/flypy");
+    EXPECT_EQ(get_xdg_data_dir(), "/tmp/flypy_abs_dat/flypy");
+
+    ::setenv("XDG_CONFIG_HOME", "relative/cfg_path", 1);
+    ::setenv("XDG_DATA_HOME", "relative/data_path", 1);
+    EXPECT_EQ(get_xdg_config_dir(), "/tmp/flypy_fake_home/.config/flypy");
+    EXPECT_EQ(get_xdg_data_dir(), "/tmp/flypy_fake_home/.local/share/flypy");
+
+    ::setenv("HOME", "relative_home", 1);
+    const std::string fallback_home = get_home_dir();
+    EXPECT_FALSE(fallback_home.empty());
+    EXPECT_EQ(fallback_home.front(), '/');
+    EXPECT_NE(fallback_home, "/tmp"); // Never bare shared "/tmp" even if UID missing from /etc/passwd
+
+    restore_env("HOME", old_home);
+    restore_env("XDG_CONFIG_HOME", old_xcfg);
+    restore_env("XDG_DATA_HOME", old_xdat);
+
+    // 2. ensure_dir_recursive: empty path & collision with an existing regular file MUST return false (M13)
+    EXPECT_FALSE(ensure_dir_recursive(""));
+    const std::string base_tmp = "/tmp/flypy_plat_ut_" + std::to_string(static_cast<long>(::getpid()));
+    const std::string nested_dir = base_tmp + "/a/b";
+    EXPECT_TRUE(ensure_dir_recursive(nested_dir));
+    EXPECT_TRUE(ensure_dir_recursive(nested_dir)); // Idempotent on existing directory
+
+    const std::string reg_file = base_tmp + "/blocker_file";
+    {
+        std::ofstream ofs(reg_file, std::ios::trunc);
+        ofs << "file";
+    }
+    EXPECT_FALSE(ensure_dir_recursive(reg_file));
+    EXPECT_FALSE(ensure_dir_recursive(reg_file + "/subdir"));
+
+    ::unlink(reg_file.c_str());
+    ::rmdir((base_tmp + "/a/b").c_str());
+    ::rmdir((base_tmp + "/a").c_str());
+    ::rmdir(base_tmp.c_str());
+
+    // 3. resolve_host_nosudo: localhost, IPv4/IPv6 literals, bracketed IPv6, and unresolvable host
+    EXPECT_TRUE(resolve_host_nosudo("").has_value());
+    const auto lh = resolve_host_nosudo("localhost");
+    ASSERT_TRUE(lh.has_value());
+    EXPECT_FALSE(lh->empty());
+
+    const auto v4 = resolve_host_nosudo("127.0.0.1");
+    ASSERT_TRUE(v4.has_value());
+    ASSERT_EQ(v4->size(), 1u);
+    EXPECT_FALSE((*v4)[0].is_ipv6);
+    EXPECT_EQ((*v4)[0].addr_bytes[0], 127u);
+    EXPECT_EQ((*v4)[0].addr_bytes[3], 1u);
+
+    const auto v6 = resolve_host_nosudo("[::1]");
+    ASSERT_TRUE(v6.has_value());
+    ASSERT_EQ(v6->size(), 1u);
+    EXPECT_TRUE((*v6)[0].is_ipv6);
+    EXPECT_EQ((*v6)[0].addr_bytes[15], 1u);
+
+    EXPECT_FALSE(resolve_host_nosudo("nonexistent.invalid.flypy-test").has_value());
+    EXPECT_FALSE(get_local_nodename().empty());
+
+    // 4. Unaligned read_le / read_be / write_le / write_be round-trips (UBSan alignment verification)
+    std::array<std::uint8_t, 32> unaligned_buf{};
+    write_le<std::uint16_t>(unaligned_buf.data() + 1, 0x1234u);
+    write_be<std::uint16_t>(unaligned_buf.data() + 3, 0x1234u);
+    write_le<std::uint32_t>(unaligned_buf.data() + 5, 0x89ABCDEFu);
+    write_be<std::uint32_t>(unaligned_buf.data() + 9, 0x89ABCDEFu);
+    write_le<std::uint64_t>(unaligned_buf.data() + 13, 0x0123456789ABCDEFULL);
+    write_be<std::uint64_t>(unaligned_buf.data() + 21, 0x0123456789ABCDEFULL);
+
+    EXPECT_EQ(read_le<std::uint16_t>(unaligned_buf.data() + 1), 0x1234u);
+    EXPECT_EQ(read_be<std::uint16_t>(unaligned_buf.data() + 3), 0x1234u);
+    EXPECT_EQ(unaligned_buf[1], 0x34u);
+    EXPECT_EQ(unaligned_buf[3], 0x12u);
+    EXPECT_EQ(read_le<std::uint32_t>(unaligned_buf.data() + 5), 0x89ABCDEFu);
+    EXPECT_EQ(read_be<std::uint32_t>(unaligned_buf.data() + 9), 0x89ABCDEFu);
+    EXPECT_EQ(read_le<std::uint64_t>(unaligned_buf.data() + 13), 0x0123456789ABCDEFULL);
+    EXPECT_EQ(read_be<std::uint64_t>(unaligned_buf.data() + 21), 0x0123456789ABCDEFULL);
 }

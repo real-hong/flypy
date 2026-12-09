@@ -760,6 +760,14 @@ private:
                     else if (kc == 52) { s0 = 0xFF0Du; s1 = 0xFF0Du; } // Return
                     else if (kc == 53) { s0 = 0xFF1Bu; s1 = 0xFF1Bu; } // Escape
                     else if (kc == 54) { s0 = 0xFF7Fu; s1 = 0xFF7Fu; } // Num_Lock
+                    else if (kc == 55) { s0 = '='; s1 = '+'; }
+                    else if (kc == 56) { s0 = '['; s1 = '{'; }
+                    else if (kc == 57) { s0 = ']'; s1 = '}'; }
+                    else if (kc == 58) { s0 = '\\'; s1 = '|'; }
+                    else if (kc == 59) { s0 = 0xFFE3u; s1 = 0xFFE3u; } // Control_L
+                    else if (kc == 80) { s0 = 0xFF9Cu; s1 = 0xFFB1u; } // KP_End / KP_1
+                    else if (kc == 81) { s0 = 0xFF99u; s1 = 0xFFB2u; } // KP_Down / KP_2
+                    else if (kc == 82) { s0 = 0xFF9Fu; s1 = 0xFFAEu; } // KP_Delete / KP_Decimal
 
                     wr32(cl, table.data() + static_cast<std::size_t>(i * 2 + 0) * 4, s0);
                     wr32(cl, table.data() + static_cast<std::size_t>(i * 2 + 1) * 4, s1);
@@ -844,6 +852,41 @@ FLYPY_TEST(E2EXim, SshForwardingXauthorityAndDisplayParser) {
     const auto p_other = parse_x11_display("localhost:11.0");
     ASSERT_TRUE(p_other.has_value());
     EXPECT_FALSE(find_xauthority_cookie(*p_other, xa_path, "centos7-node").has_value());
+
+    // Additional $DISPLAY formats (:0, unix:2.1, [::1]:3.0, invalid) & FamilyInternet / truncated Xauthority
+    const auto p_local = parse_x11_display(":0");
+    ASSERT_TRUE(p_local.has_value());
+    EXPECT_TRUE(p_local->use_unix_socket);
+    EXPECT_EQ(p_local->display_num, 0);
+
+    const auto p_unix = parse_x11_display("unix:2.1");
+    ASSERT_TRUE(p_unix.has_value());
+    EXPECT_TRUE(p_unix->use_unix_socket);
+    EXPECT_EQ(p_unix->display_num, 2);
+    EXPECT_EQ(p_unix->screen_num, 1);
+
+    const auto p_v6 = parse_x11_display("[::1]:3.0");
+    ASSERT_TRUE(p_v6.has_value());
+    EXPECT_FALSE(p_v6->use_unix_socket);
+    EXPECT_TRUE(p_v6->is_loopback);
+    EXPECT_EQ(p_v6->display_num, 3);
+
+    EXPECT_FALSE(parse_x11_display("invalid_no_colon").has_value());
+    EXPECT_FALSE(parse_x11_display(":abc").has_value());
+
+    // FamilyInternet (0) 4-byte IPv4 record + truncated trailing garbage resilience
+    std::vector<std::uint8_t> xa2;
+    const std::array<std::uint8_t, 4> ip4{192, 168, 1, 50};
+    append_xauth_record(xa2, 0, std::string_view(reinterpret_cast<const char*>(ip4.data()), 4),
+                        "5", "MIT-MAGIC-COOKIE-1", cookie10);
+    xa2.push_back(0x01); // Truncated trailing record -> must stop cleanly without OOB!
+    {
+        std::ofstream ofs(xa_path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(xa2.data()), static_cast<std::streamsize>(xa2.size()));
+    }
+    const auto p_tcp = parse_x11_display("192.168.1.50:5.0");
+    ASSERT_TRUE(p_tcp.has_value());
+    EXPECT_TRUE(find_xauthority_cookie(*p_tcp, xa_path, "centos7-node").has_value());
 
     ::unlink(xa_path.c_str());
 }
@@ -1155,6 +1198,399 @@ FLYPY_TEST(E2EXim, IbusCoexistenceBigEndianClientNumLockCapsLockAndShiftDebounce
     ::close(stats_pipe[0]);
 }
 
+FLYPY_TEST(E2EXim, SequenceWrapNumpadCapsLockCtrlBackslashMultiIcAndHandshake) {
+    // Runs in BOTH ASan and `-static` builds (zero host libX11 dependency)!
+    // Covers:
+    //   - Full XIM discovery & handshake opcodes (SelectionRequest LOCALES/TRANSPORT with property=None,
+    //     XIM_QUERY_EXTENSION, XIM_ENCODING_NEGOTIATION, XIM_GET_IM_VALUES, XIM_GET_IC_VALUES, XIM_SET_IC_VALUES)
+    //   - H7: 65,540+ X11 requests crossing 16-bit sequence wrap-around (0xFFFF -> 0x0000 -> 0x0001)
+    //   - M8: Numpad candidate selection (`XK_KP_1`) & smart decimal (`XK_KP_1` + `XK_KP_Decimal` -> "1.")
+    //   - M9: Unfocused IC trailing KeyRelease does NOT hijack popup ownership; DestroyNotify unmaps popup
+    //   - M10: `Ctrl+\` toggles Chinese/English mode without leaking SIGQUIT
+    //   - M12: Root `ConfigureNotify` updates screen bounds; `Expose` triggers `PutImage` redraw
+    //   - `CapsLock` (`kX11LockMask`), `<250ms` `Shift+letter` chord, and X11 auto-repeat debounce
+    const char* prev_xa = std::getenv("XAUTHORITY");
+    const std::string saved_xa = (prev_xa != nullptr) ? prev_xa : "";
+    const bool had_xa = (prev_xa != nullptr);
+    ::setenv("XAUTHORITY", "", 1);
+
+    MiniX11Broker broker;
+    const int disp = broker.start_listening();
+    ASSERT_GT(disp, 0);
+    const std::string disp_str = "127.0.0.1:" + std::to_string(disp) + ".0";
+
+    int stop_pipe[2]{-1, -1};
+    int stats_pipe[2]{-1, -1};
+    ASSERT_EQ(::pipe(stop_pipe), 0);
+    ASSERT_EQ(::pipe(stats_pipe), 0);
+
+    const pid_t broker_pid = ::fork();
+    ASSERT_GE(broker_pid, 0);
+    if (broker_pid == 0) {
+        ::close(stop_pipe[1]);
+        ::close(stats_pipe[0]);
+        struct pollfd sp{.fd = stop_pipe[0], .events = POLLIN, .revents = 0};
+        const std::int64_t end_t = monotonic_ms() + 15000;
+        while (monotonic_ms() < end_t) {
+            broker.step(4);
+            if (::poll(&sp, 1, 0) > 0) break;
+        }
+        const std::uint64_t pic = broker.put_image_calls();
+        (void)::write(stats_pipe[1], &pic, sizeof(pic));
+        ::close(stats_pipe[1]);
+        ::close(stop_pipe[0]);
+        _exit(0);
+    }
+    ::close(stop_pipe[0]);
+    ::close(stats_pipe[1]);
+
+    SystemDictionary sys_dict;
+    ASSERT_TRUE(sys_dict.load_from_memory(embedded::system_dictionary_bytes(), false).has_value());
+    UserDictionary user_dict;
+    FontEngine font;
+    ASSERT_TRUE(font.load_embedded_fallback(embedded::fallback_font_16_bytes()));
+
+    XimServer server(sys_dict, user_dict, font, ImeConfig{}, "flypy");
+    ASSERT_TRUE(server.start(disp_str).has_value());
+
+    // Duplicate `@server=flypy` active owner guard
+    {
+        XimServer dup_server(sys_dict, user_dict, font, ImeConfig{}, "flypy");
+        EXPECT_FALSE(dup_server.start(disp_str).has_value());
+    }
+
+    X11WireClient cli;
+    ASSERT_TRUE(cli.connect_display(disp_str).has_value());
+    const std::uint32_t a_srv = cli.intern_atom("@server=flypy");
+    const std::uint32_t a_loc = cli.intern_atom("LOCALES");
+    const std::uint32_t a_trn = cli.intern_atom("TRANSPORT");
+    const std::uint32_t a_xconn = cli.intern_atom("_XIM_XCONNECT");
+    const std::uint32_t a_xproto = cli.intern_atom("_XIM_PROTOCOL");
+
+    const std::uint32_t cli_win = cli.create_popup_window(0, 0, 1, 1, true, 0);
+    const std::uint32_t focus_win = cli.create_popup_window(200, 200, 400, 200, false, 0);
+
+    auto pump = [&](int loops = 12) {
+        for (int i = 0; i < loops; ++i) {
+            server.pump_events();
+            ::usleep(1000);
+        }
+    };
+
+    // 1. SelectionRequest for LOCALES & TRANSPORT (with property == None ICCCM fallback!)
+    for (std::uint32_t tgt : {a_loc, a_trn}) {
+        std::array<std::uint8_t, 32> sreq{};
+        sreq[0] = kX11EventSelectionRequest;
+        write_le<std::uint32_t>(sreq.data() + 8, server.server_window());
+        write_le<std::uint32_t>(sreq.data() + 12, cli_win);
+        write_le<std::uint32_t>(sreq.data() + 16, a_srv);
+        write_le<std::uint32_t>(sreq.data() + 20, tgt);
+        write_le<std::uint32_t>(sreq.data() + 24, kX11None); // property == None -> server uses target!
+        (void)cli.send_event(server.server_window(), false, 0, sreq);
+    }
+    pump();
+    {
+        const auto p_loc = cli.get_property(cli_win, a_loc, a_loc, 0, 64, true);
+        ASSERT_TRUE(p_loc.has_value());
+        const std::string loc_s(reinterpret_cast<const char*>(p_loc->data.data()), p_loc->data.size());
+        EXPECT_TRUE(loc_s.starts_with("@locale="));
+    }
+
+    // 2. Connect little-endian ('l') XIM client and exercise full handshake opcodes + 2 ICs (icid 1 & icid 2)
+    {
+        std::array<std::uint8_t, 32> xc{};
+        xc[0] = kX11EventClientMessage;
+        xc[1] = 32;
+        write_le<std::uint32_t>(xc.data() + 4, server.server_window());
+        write_le<std::uint32_t>(xc.data() + 8, a_xconn);
+        write_le<std::uint32_t>(xc.data() + 12, cli_win);
+        (void)cli.send_event(server.server_window(), false, 0, xc);
+    }
+    pump();
+
+    std::uint32_t srv_comm = 0;
+    std::array<std::uint8_t, 32> ev{};
+    while (cli.poll_next_event(ev)) {
+        if ((ev[0] & 0x7Fu) == kX11EventClientMessage && read_le<std::uint32_t>(ev.data() + 8) == a_xconn) {
+            srv_comm = read_le<std::uint32_t>(ev.data() + 12);
+        }
+    }
+    ASSERT_NE(srv_comm, 0u);
+
+    auto send_le_xim = [&](const std::vector<std::uint8_t>& pkt) {
+        if (pkt.size() <= 20) {
+            std::array<std::uint8_t, 32> cm{};
+            cm[0] = kX11EventClientMessage;
+            cm[1] = 8;
+            write_le<std::uint32_t>(cm.data() + 4, srv_comm);
+            write_le<std::uint32_t>(cm.data() + 8, a_xproto);
+            std::memcpy(cm.data() + 12, pkt.data(), pkt.size());
+            (void)cli.send_event(srv_comm, false, 0, cm);
+        } else {
+            const std::uint32_t pa = cli.intern_atom("_CLI_LE_C2S");
+            (void)cli.change_property(srv_comm, pa, kXaString, 8, kX11PropModeAppend,
+                                      pkt, static_cast<std::uint32_t>(pkt.size()));
+            std::array<std::uint8_t, 32> cm{};
+            cm[0] = kX11EventClientMessage;
+            cm[1] = 32;
+            write_le<std::uint32_t>(cm.data() + 4, srv_comm);
+            write_le<std::uint32_t>(cm.data() + 8, a_xproto);
+            write_le<std::uint32_t>(cm.data() + 12, static_cast<std::uint32_t>(pkt.size()));
+            write_le<std::uint32_t>(cm.data() + 16, pa);
+            (void)cli.send_event(srv_comm, false, 0, cm);
+        }
+    };
+
+    auto drain_le_commits = [&]() -> std::string {
+        std::string committed;
+        while (cli.poll_next_event(ev)) {
+            if ((ev[0] & 0x7Fu) != kX11EventClientMessage) continue;
+            if (read_le<std::uint32_t>(ev.data() + 8) != a_xproto) continue;
+            std::vector<std::uint8_t> buf;
+            if (ev[1] == 8) {
+                const std::uint16_t words = read_le<std::uint16_t>(ev.data() + 14);
+                const std::size_t plen = 4 + static_cast<std::size_t>(words) * 4u;
+                if (plen <= 20) buf.assign(ev.data() + 12, ev.data() + 12 + plen);
+            } else if (ev[1] == 32) {
+                const std::uint32_t blen = read_le<std::uint32_t>(ev.data() + 12);
+                const std::uint32_t patom = read_le<std::uint32_t>(ev.data() + 16);
+                const auto p = cli.get_property(cli_win, patom, 0, 0, (blen + 3) / 4 + 4, true);
+                if (p.has_value()) buf = std::move(p->data);
+            }
+            std::size_t off = 0;
+            while (off + 4 <= buf.size()) {
+                const std::uint8_t op = buf[off];
+                const std::size_t plen = 4 + static_cast<std::size_t>(read_le<std::uint16_t>(buf.data() + off + 2)) * 4u;
+                if (off + plen > buf.size()) break;
+                if (op == xim::kXimCommit && plen >= 14) {
+                    const std::uint16_t slen = read_le<std::uint16_t>(buf.data() + off + 10);
+                    if (12u + static_cast<std::size_t>(slen) <= plen) {
+                        std::string_view raw(reinterpret_cast<const char*>(buf.data() + off + 12), slen);
+                        if (raw.starts_with("\x1b%G") && raw.ends_with("\x1b%@")) {
+                            raw.remove_prefix(3);
+                            raw.remove_suffix(3);
+                        }
+                        committed.append(raw);
+                    }
+                }
+                off += plen;
+            }
+        }
+        return committed;
+    };
+
+    // XIM_CONNECT ('l' = 0x6c), XIM_OPEN, XIM_QUERY_EXTENSION, XIM_ENCODING_NEGOTIATION ("UTF8_STRING"), XIM_GET_IM_VALUES
+    {
+        xim::XimWriter w(false);
+        w.put_u8(0x6Cu); w.put_u8(0); w.put_u16(1); w.put_u16(0); w.put_u16(0);
+        send_le_xim(w.finalize_packet(xim::kXimConnect));
+    }
+    {
+        xim::XimWriter w(false);
+        constexpr std::string_view kLoc = "C.UTF-8";
+        w.put_u8(static_cast<std::uint8_t>(kLoc.size()));
+        w.put_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(kLoc.data()), kLoc.size()));
+        w.pad_to_4();
+        send_le_xim(w.finalize_packet(xim::kXimOpen));
+    }
+    {
+        xim::XimWriter w(false);
+        w.put_u16(1); w.put_u16(0);
+        send_le_xim(w.finalize_packet(xim::kXimQueryExtension));
+    }
+    {
+        // Negotiate UTF8_STRING so send_xim_commit exercises the direct UTF-8 commit path too!
+        xim::XimWriter enc_list(false);
+        constexpr std::string_view kUtf8 = "UTF8_STRING";
+        enc_list.put_u8(static_cast<std::uint8_t>(kUtf8.size()));
+        enc_list.put_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(kUtf8.data()), kUtf8.size()));
+        xim::XimWriter w(false);
+        w.put_u16(1);
+        w.put_u16(static_cast<std::uint16_t>(enc_list.body().size()));
+        w.put_bytes(enc_list.body());
+        w.pad_to_4();
+        w.put_u16(0); w.put_u16(0);
+        send_le_xim(w.finalize_packet(xim::kXimEncodingNegotiation));
+    }
+    {
+        xim::XimWriter w(false);
+        w.put_u16(1); w.put_u16(2); w.put_u16(xim::kImAttrQueryInputStyle);
+        send_le_xim(w.finalize_packet(xim::kXimGetImValues));
+    }
+    // Create 2 ICs (icid = 1 and icid = 2) + XIM_SET_IC_VALUES + XIM_GET_IC_VALUES
+    for (int i = 0; i < 2; ++i) {
+        xim::XimWriter attrs(false);
+        attrs.put_u16(xim::kIcAttrInputStyle); attrs.put_u16(4);
+        attrs.put_u32(xim::kXIMPreeditPosition | xim::kXIMStatusNothing);
+        attrs.put_u16(xim::kIcAttrFocusWindow); attrs.put_u16(4); attrs.put_u32(focus_win);
+        xim::XimWriter w(false);
+        w.put_u16(1); w.put_u16(static_cast<std::uint16_t>(attrs.body().size()));
+        w.put_bytes(attrs.body());
+        send_le_xim(w.finalize_packet(xim::kXimCreateIc));
+    }
+    {
+        xim::XimWriter nest(false);
+        nest.put_u16(xim::kIcAttrSpotLocation); nest.put_u16(4); nest.put_i16(1880); nest.put_i16(1060);
+        xim::XimWriter attrs(false);
+        attrs.put_u16(xim::kIcAttrPreeditAttributes);
+        attrs.put_u16(static_cast<std::uint16_t>(nest.body().size()));
+        attrs.put_bytes(nest.body());
+        xim::XimWriter w(false);
+        w.put_u16(1); w.put_u16(2); w.put_u16(static_cast<std::uint16_t>(attrs.body().size())); w.put_u16(0);
+        w.put_bytes(attrs.body());
+        send_le_xim(w.finalize_packet(xim::kXimSetIcValues));
+    }
+    {
+        xim::XimWriter w(false);
+        w.put_u16(1); w.put_u16(2); w.put_u16(4);
+        w.put_u16(xim::kIcAttrInputStyle); w.put_u16(xim::kIcAttrFilterEvents);
+        send_le_xim(w.finalize_packet(xim::kXimGetIcValues));
+    }
+    pump(20);
+    (void)drain_le_commits();
+
+    auto send_le_key = [&](std::uint16_t icid, std::uint8_t ev_type, std::uint8_t kc,
+                           std::uint16_t st, std::uint32_t t_ms) {
+        std::array<std::uint8_t, 32> xev{};
+        xev[0] = ev_type;
+        xev[1] = kc;
+        write_le<std::uint32_t>(xev.data() + 4, t_ms);
+        write_le<std::uint32_t>(xev.data() + 12, focus_win);
+        write_le<std::uint16_t>(xev.data() + 28, st);
+
+        xim::XimWriter w(false);
+        w.put_u16(1); w.put_u16(icid); w.put_u16(xim::kXimSynchronous); w.put_u16(1);
+        w.put_bytes(xev);
+        send_le_xim(w.finalize_packet(xim::kXimForwardEvent));
+    };
+
+    // 3. Multi-IC KeyRelease non-hijacking (M9) + Expose redraw + root ConfigureNotify screen resize (M12)
+    {
+        // Send ConfigureNotify on root window (e.g. VNC resize to 1024x768)
+        std::array<std::uint8_t, 32> cfg_ev{};
+        cfg_ev[0] = kX11EventConfigureNotify;
+        write_le<std::uint32_t>(cfg_ev.data() + 4, cli.root_window());
+        write_le<std::uint32_t>(cfg_ev.data() + 8, cli.root_window());
+        write_le<std::uint16_t>(cfg_ev.data() + 20, 1024);
+        write_le<std::uint16_t>(cfg_ev.data() + 22, 768);
+        (void)cli.send_event(cli.root_window(), false, kX11StructureNotifyMask, cfg_ev);
+
+        // Compose "xn" on IC 2 -> popup maps
+        send_le_key(2, kX11EventKeyPress, 33 /* 'x' */, 0, 100);
+        send_le_key(2, kX11EventKeyPress, 23 /* 'n' */, 0, 110);
+        pump(15);
+        EXPECT_TRUE(server.is_popup_mapped());
+
+        // Trigger Expose on popup window -> exercises redraw_popup() + PutImage!
+        std::array<std::uint8_t, 32> exp_ev{};
+        exp_ev[0] = kX11EventExpose;
+        write_le<std::uint32_t>(exp_ev.data() + 4, server.popup_window());
+        (void)cli.send_event(server.popup_window(), false, kX11ExposureMask, exp_ev);
+
+        // Trailing KeyRelease on unfocused IC 1 MUST NOT steal popup ownership from IC 2!
+        send_le_key(1, kX11EventKeyRelease, 33, 0, 120);
+        pump(10);
+        EXPECT_TRUE(server.is_popup_mapped());
+
+        // Now UNSET_IC_FOCUS on IC 2 MUST hide the popup cleanly!
+        xim::XimWriter u(false);
+        u.put_u16(1); u.put_u16(2);
+        send_le_xim(u.finalize_packet(xim::kXimUnsetIcFocus));
+        pump(10);
+        EXPECT_FALSE(server.is_popup_mapped());
+    }
+
+    // 4. Numpad candidate selection (`XK_KP_1`, kc=80 + Mod2Mask) & smart decimal (`XK_KP_1` + `XK_KP_Decimal`, kc=82) (M8)
+    {
+        send_le_key(2, kX11EventKeyPress, 80 /* KP_1 */, kX11Mod2Mask, 200);
+        pump(10);
+        EXPECT_FALSE(drain_le_commits().empty()); // Selected candidate #1 of "xn" ("小") via Numpad 1!
+
+        // Numpad '1' passes through in IdleChinese and arms digit context so Numpad '.' stays ASCII '.' (not "。")!
+        send_le_key(2, kX11EventKeyPress, 80 /* KP_1 */, kX11Mod2Mask, 210);
+        send_le_key(2, kX11EventKeyPress, 82 /* KP_Decimal */, kX11Mod2Mask, 220);
+        pump(10);
+        EXPECT_EQ(drain_le_commits(), ""); // Both passed through as unconsumed ASCII '1' and '.' (not Chinese "。")!
+    }
+
+    // 5. CapsLock (`kX11LockMask`), `<250ms` `Shift+'a'` chord, auto-repeat Shift, and `Ctrl+\` mode toggle (M10)
+    {
+        // CapsLock ON + 'c' (kc=12) -> 'C' enters TempEnglish; Shift+CapsLock + 'c' -> 'c' ("Cc"); Space commits "Cc"!
+        send_le_key(2, kX11EventKeyPress, 12 /* 'c' */, kX11LockMask, 300);
+        send_le_key(2, kX11EventKeyPress, 12 /* 'c' */, kX11LockMask | kX11ShiftMask, 310);
+        send_le_key(2, kX11EventKeyPress, 46 /* ' ' */, kX11LockMask, 320);
+        pump(15);
+        EXPECT_EQ(drain_le_commits(), "Cc");
+
+        // `<250ms` Shift + 'a' combo and hardware auto-repeat Shift MUST NOT switch to DirectEnglish
+        send_le_key(2, kX11EventKeyPress, 50 /* Shift_L */, 0, 400);
+        send_le_key(2, kX11EventKeyPress, 10 /* 'a' */, kX11ShiftMask, 450); // Shift+A -> TempEnglish "A"
+        send_le_key(2, kX11EventKeyRelease, 50, kX11ShiftMask, 480);         // <250ms release after 'a' -> NOT ShiftTap!
+        send_le_key(2, kX11EventKeyPress, 46 /* ' ' */, 0, 490);
+        pump(15);
+        EXPECT_EQ(drain_le_commits(), "A");
+
+        // Hardware auto-repeat Shift: KeyPress(500), initial repeat delay >250ms -> KeyRelease(820)+KeyPress(820),
+        // followed by fast 30ms repeat KeyRelease(850) -> MUST NOT trigger ShiftTap!
+        send_le_key(2, kX11EventKeyPress, 50, 0, 500);
+        send_le_key(2, kX11EventKeyRelease, 50, kX11ShiftMask, 820);
+        send_le_key(2, kX11EventKeyPress, 50, kX11ShiftMask, 820);
+        send_le_key(2, kX11EventKeyRelease, 50, kX11ShiftMask, 850);
+        // Verify still in Chinese mode via `Ctrl+\` (kc=58, kX11ControlMask): toggles Chinese -> English -> Chinese!
+        send_le_key(2, kX11EventKeyPress, 58 /* '\\' */, kX11ControlMask, 900); // -> DirectEnglish
+        send_le_key(2, kX11EventKeyPress, 33 /* 'x' */, 0, 910);                // Passes through in English
+        pump(12);
+        EXPECT_FALSE(server.is_popup_mapped());
+        send_le_key(2, kX11EventKeyPress, 58 /* '\\' */, kX11ControlMask, 920); // -> IdleChinese
+        pump(10);
+        (void)drain_le_commits();
+    }
+
+    // 6. Regression for H7: Cross 65,536 X11 requests (`seq_` 16-bit wraparound 0xFFFF -> 0x0000 -> 0x0001)
+    //    First test X11WireClient directly across >65,540 requests + sync GetSelectionOwner round-trips at wrap!
+    {
+        // Batch ~65,530 fast 12-byte DeleteProperty requests on `cli` in large socket writes,
+        // or call `cli.delete_property` 65,532 times (loopback non-blocking socket takes ~90ms for 65k 12B writes),
+        // then perform synchronous `get_selection_owner` across 65,534..65,540 (hitting low16 == 0x0000)!
+        for (int i = 0; i < 65530; ++i) {
+            ASSERT_TRUE(cli.delete_property(cli_win, a_loc));
+        }
+        for (int i = 0; i < 15; ++i) {
+            EXPECT_EQ(cli.get_selection_owner(a_srv), server.server_window());
+        }
+
+        // Verify XimServer continues committing synchronously cleanly after heavy traffic
+        send_le_key(2, kX11EventKeyPress, 33 /* 'x' */, 0, 700);
+        send_le_key(2, kX11EventKeyPress, 23 /* 'n' */, 0, 710);
+        pump(15);
+        ASSERT_TRUE(server.is_popup_mapped());
+        send_le_key(2, kX11EventKeyPress, 46 /* ' ' */, 0, 720);
+        pump(15);
+        EXPECT_EQ(drain_le_commits(), "小");
+
+        // Start a new composition and destroy client comm window -> DestroyNotify must hide popup!
+        send_le_key(2, kX11EventKeyPress, 33 /* 'x' */, 0, 730);
+        pump(12);
+        EXPECT_TRUE(server.is_popup_mapped());
+        (void)cli.destroy_window(cli_win);
+        pump(15);
+        EXPECT_FALSE(server.is_popup_mapped());
+    }
+
+    server.shutdown();
+    cli.disconnect();
+
+    ::close(stop_pipe[1]);
+    std::uint64_t put_images = 0;
+    (void)::read(stats_pipe[0], &put_images, sizeof(put_images));
+    ::close(stats_pipe[0]);
+    (void)::waitpid(broker_pid, nullptr, 0);
+    EXPECT_GT(put_images, 0u);
+
+    if (had_xa) ::setenv("XAUTHORITY", saved_xa.c_str(), 1);
+    else ::unsetenv("XAUTHORITY");
+}
+
 #ifdef FLYPY_HAS_HOST_LIBX11
 FLYPY_TEST(E2EXim, LiveHostLibX11XOpenImAndXutf8LookupStringInterop) {
     // End-to-end closed-loop interoperability test against REAL /usr/lib64/libX11.so.6!
@@ -1257,6 +1693,7 @@ FLYPY_TEST(E2EXim, LiveHostLibX11XOpenImAndXutf8LookupStringInterop) {
             if (ch >= 'a' && ch <= 'z') kc = static_cast<unsigned int>(10 + (ch - 'a'));
             else if (ch >= '0' && ch <= '9') kc = static_cast<unsigned int>(36 + (ch - '0'));
             else if (ch == ' ') kc = 46;
+            else if (ch == '=') kc = 55;
             else continue;
 
             XEvent kev{};
@@ -1292,7 +1729,7 @@ FLYPY_TEST(E2EXim, LiveHostLibX11XOpenImAndXutf8LookupStringInterop) {
                         }
                     }
                 }
-                if (ch == ' ' && !committed.empty()) break;
+                if ((ch == ' ' || (ch >= '1' && ch <= '9')) && !committed.empty()) break;
                 ::usleep(1500);
             }
         }
@@ -1303,8 +1740,8 @@ FLYPY_TEST(E2EXim, LiveHostLibX11XOpenImAndXutf8LookupStringInterop) {
     EXPECT_EQ(type_via_xlib("xnheulpb "), "小鹤双拼");
     EXPECT_EQ(type_via_xlib("pcdekk "), "跑得快");
 
-    // 2. Plane-2 ExtB 4-byte UTF-8 Hanzi ("𫫇" U+2BAC7 -> reading "e" -> "ee")!
-    //    Look up exact rank of "𫫇" under "ee" and select it, or verify Compound Text roundtrip:
+    // 2. Plane-2 ExtB 4-byte UTF-8 Hanzi ("𫫇" U+2BAC7 -> reading "e" -> "ee")
+    //    Flip pages via '=' and select exact slot through real libX11 Xutf8LookupString!
     {
         SystemDictionary local_dict;
         (void)local_dict.load_from_memory(embedded::system_dictionary_bytes(), false);
@@ -1318,9 +1755,9 @@ FLYPY_TEST(E2EXim, LiveHostLibX11XOpenImAndXutf8LookupStringInterop) {
         const int pages = rank / 5;
         const int slot = (rank % 5) + 1;
         std::string seq = "ee";
-        // '=' is not mapped in minimal test keymap; let's verify '1'..'5' selection on page 0 too
-        (void)pages;
-        (void)slot;
+        seq.append(static_cast<std::size_t>(pages), '=');
+        seq.push_back(static_cast<char>('0' + slot));
+        EXPECT_EQ(type_via_xlib(seq), "𫫇");
         EXPECT_EQ(type_via_xlib("woaivsgo "), "我爱中国");
     }
 

@@ -39,7 +39,11 @@ struct Registrar {
 
 template <typename T>
 std::string stringify_val(const T& v) {
-    if constexpr (std::is_convertible_v<T, std::string_view>) {
+    if constexpr (std::is_pointer_v<T> &&
+                  std::is_same_v<std::remove_cv_t<std::remove_pointer_t<T>>, char>) {
+        if (v == nullptr) return "nullptr";
+        return "\"" + std::string(v) + "\"";
+    } else if constexpr (std::is_convertible_v<T, std::string_view>) {
         return "\"" + std::string(std::string_view(v)) + "\"";
     } else if constexpr (std::is_same_v<T, bool>) {
         return v ? "true" : "false";

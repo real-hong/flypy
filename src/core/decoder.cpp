@@ -9,6 +9,81 @@ namespace flypy {
 
 namespace {
 
+std::string_view final_key_mnemonic(char k) noexcept {
+    switch (k) {
+        case 'q': return "Q=iu (秋)";
+        case 'w': return "W=ei (闱)";
+        case 'e': return "E=e (鹅)";
+        case 'r': return "R=uan (软)";
+        case 't': return "T=ue/üe (月)";
+        case 'y': return "Y=un (云)";
+        case 'u': return "U=u (梳)";
+        case 'i': return "I=i (翅)";
+        case 'o': return "O=o/uo (喔)";
+        case 'p': return "P=ie (贴)";
+        case 'a': return "A=a (啊)";
+        case 's': return "S=ong/iong (松)";
+        case 'd': return "D=ai (戴)";
+        case 'f': return "F=en (奋)";
+        case 'g': return "G=eng (更)";
+        case 'h': return "H=ang (航)";
+        case 'j': return "J=an (安)";
+        case 'k': return "K=ing/uai (迎/快)";
+        case 'l': return "L=iang/uang (两/王)";
+        case 'z': return "Z=ou (奏)";
+        case 'x': return "X=ia/ua (夏/蛙)";
+        case 'c': return "C=ao (草)";
+        case 'v': return "V=ui/ü (追/鱼)";
+        case 'b': return "B=in (滨)";
+        case 'n': return "N=iao (鸟)";
+        case 'm': return "M=ian (眠)";
+        default: return {};
+    }
+}
+
+std::string format_flypy_mnemonic(std::array<char, 2> fk, std::string_view canonical_py) {
+    char c1 = fk[0];
+    char c2 = fk[1];
+    if (c1 >= 'A' && c1 <= 'Z') c1 = static_cast<char>(c1 - 'A' + 'a');
+    if (c2 >= 'A' && c2 <= 'Z') c2 = static_cast<char>(c2 - 'A' + 'a');
+
+    const bool is_zero_initial =
+        !canonical_py.empty() &&
+        (canonical_py[0] == 'a' || canonical_py[0] == 'o' || canonical_py[0] == 'e');
+
+    if (is_zero_initial) {
+        const auto up1 = static_cast<char>(c1 - 'a' + 'A');
+        const auto up2 = static_cast<char>(c2 - 'a' + 'A');
+        if (canonical_py.size() == 1) {
+            return std::string("零声母单字母双击 ") + up1 + up2;
+        }
+        if (canonical_py.size() == 2) {
+            return std::string("零声母双字母直打 ") + up1 + up2;
+        }
+        return std::string("零声母首字母 ") + up1 + " + 韵母键 " + std::string(final_key_mnemonic(c2));
+    }
+
+    std::string ini_desc;
+    if (c1 == 'v') {
+        ini_desc = "V=zh (追)";
+    } else if (c1 == 'i') {
+        ini_desc = "I=ch (翅)";
+    } else if (c1 == 'u') {
+        ini_desc = "U=sh (梳)";
+    } else if (c1 >= 'a' && c1 <= 'z') {
+        const auto up1 = static_cast<char>(c1 - 'a' + 'A');
+        ini_desc = std::string(1, up1) + "=声母" + std::string(1, c1);
+    }
+
+    const std::string_view fin_desc = final_key_mnemonic(c2);
+    if (ini_desc.empty() || fin_desc.empty()) return {};
+    return ini_desc + " + " + std::string(fin_desc);
+}
+
+} // namespace
+
+namespace {
+
 struct SpanWord {
     std::size_t begin_pos = 0;
     std::size_t end_pos = 0;
@@ -81,6 +156,8 @@ BigramBeamDecoder::decode(std::string_view sub_code, const DecodeContext& ctx) c
 
         stack.clear();
         stack.push_back({start, sys_dict_.trie_root(), 0, false});
+        std::size_t visited_nodes = 0;
+        constexpr std::size_t kMaxTrieVisitsPerStart = 512;
 
         while (!stack.empty()) {
             const auto cur = stack.back();
@@ -98,14 +175,18 @@ BigramBeamDecoder::decode(std::string_view sub_code, const DecodeContext& ctx) c
                         stack.push_back({edge.end_pos, nxt, nd, ua});
                     }
                 } else {
+                    if (!ctx.enable_abbrev && edge.end_pos < M && cur.pos > lat.start_pos) {
+                        continue;
+                    }
                     const auto syls = ShuangpinTable::syllables_for_initial_key(edge.initial_key);
                     for (SyllableId sid : syls) {
                         const std::uint32_t nxt = sys_dict_.trie_step(cur.trie_node, sid);
                         if (nxt != kInvalidWordId) {
                             const auto nd = static_cast<std::uint8_t>(cur.depth + 1);
                             reached.push_back({edge.end_pos, nxt, nd, true});
-                            // Do not recurse massively past 1-key wildcard unless input continues explicitly
-                            if (edge.end_pos < M && cur.depth < 2) {
+                            ++visited_nodes;
+                            // Bound 1-key wildcard expansion per start offset while keeping multi-initial paths connected
+                            if (ctx.enable_abbrev && edge.end_pos < M && visited_nodes < kMaxTrieVisitsPerStart) {
                                 stack.push_back({edge.end_pos, nxt, nd, true});
                             }
                         }
@@ -128,12 +209,28 @@ BigramBeamDecoder::decode(std::string_view sub_code, const DecodeContext& ctx) c
         auto& out_spans = spans_at[start];
 
         // Collect UserDictionary exact matches starting at `start`
-        std::unordered_map<std::string_view, std::pair<float, std::size_t>> user_boost_for_end;
         if (user_dict_ != nullptr) {
-            // Check every distinct end_pos reachable or even-length boundary
+            // Check every distinct end_pos reachable via SystemDictionary Trie OR 2-key Shuangpin lattice spans
             std::vector<std::size_t> candidate_ends;
             for (const auto& rn : reached) candidate_ends.push_back(rn.end_pos);
             if (start == lat.start_pos) candidate_ends.push_back(M);
+
+            std::vector<std::uint8_t> seen_ep(M + 1, 0);
+            std::vector<std::pair<std::size_t, std::uint8_t>> lp_q;
+            lp_q.emplace_back(start, 0);
+            std::size_t qh = 0;
+            while (qh < lp_q.size()) {
+                const auto [p, d] = lp_q[qh++];
+                if (d >= 12 || p >= M) continue;
+                for (const LatticeEdge& le : lat.edges_from[p]) {
+                    if (!le.is_abbrev && le.end_pos <= M && !seen_ep[le.end_pos]) {
+                        seen_ep[le.end_pos] = 1;
+                        candidate_ends.push_back(le.end_pos);
+                        lp_q.emplace_back(le.end_pos, static_cast<std::uint8_t>(d + 1));
+                    }
+                }
+            }
+
             std::sort(candidate_ends.begin(), candidate_ends.end());
             candidate_ends.erase(std::unique(candidate_ends.begin(), candidate_ends.end()), candidate_ends.end());
 
@@ -492,15 +589,18 @@ QueryExplanation BigramBeamDecoder::explain_query(std::string_view query) const 
         }
     }
 
-    if (all_ascii) {
-        // 1. Check if `query` is a valid single full-Pinyin syllable (e.g. "shuang", "ang", "lve")
-        if (const auto enc = ShuangpinTable::encode_pinyin(query); enc.has_value()) {
-            const SyllableId sid = ShuangpinTable::find_syllable(query);
-            exp.summary_pinyin = std::string(ShuangpinTable::syllable_info(sid).pinyin);
-            exp.summary_flypy.assign(enc->data(), 2);
-        }
+    // 1. Check if `query` is a valid single full-Pinyin syllable (including UTF-8 'ü'/'Ü' such as "lüe", "nü")
+    const auto single_py_enc = ShuangpinTable::encode_pinyin(query);
+    if (single_py_enc.has_value()) {
+        const SyllableId sid = ShuangpinTable::find_syllable(query);
+        exp.summary_pinyin = std::string(ShuangpinTable::syllable_info(sid).pinyin);
+        exp.summary_flypy.assign(single_py_enc->data(), 2);
+        exp.summary_mnemonic = format_flypy_mnemonic(*single_py_enc, exp.summary_pinyin);
+    }
+
+    if (all_ascii || single_py_enc.has_value()) {
         // 2. If 2-letter ASCII, also show reverse 2-key Shuangpin -> Pinyin syllable(s)
-        if (query.size() == 2) {
+        if (all_ascii && query.size() == 2) {
             const auto syls = ShuangpinTable::decode_pair(query[0], query[1]);
             if (!syls.empty()) {
                 std::string py_list;
@@ -511,22 +611,31 @@ QueryExplanation BigramBeamDecoder::explain_query(std::string_view query) const 
                 if (exp.summary_pinyin.empty()) {
                     exp.summary_pinyin = py_list;
                     exp.summary_flypy = std::string(query);
+                    exp.summary_mnemonic = format_flypy_mnemonic(
+                        {query[0], query[1]}, ShuangpinTable::syllable_info(syls[0]).pinyin);
                 } else if (exp.summary_pinyin != py_list) {
                     exp.summary_pinyin += " (2-key decodes to: " + py_list + ")";
                 }
             }
         }
-        // 3. Decode `query` as a Shuangpin / Jianpin sequence to show top Chinese candidates
+        // 3. Decode `query` (or encoded 2-key flypy for UTF-8 'ü' Pinyin) to show top Chinese candidates
         std::string lower_q;
-        lower_q.reserve(query.size());
-        for (char c : query) {
-            if (c >= 'A' && c <= 'Z') lower_q.push_back(static_cast<char>(c - 'A' + 'a'));
-            else if ((c >= 'a' && c <= 'z') || c == '\'') lower_q.push_back(c);
+        if (all_ascii) {
+            lower_q.reserve(query.size());
+            for (char c : query) {
+                if (c >= 'A' && c <= 'Z') lower_q.push_back(static_cast<char>(c - 'A' + 'a'));
+                else if ((c >= 'a' && c <= 'z') || c == '\'') lower_q.push_back(c);
+            }
+        } else {
+            lower_q = exp.summary_flypy;
         }
         if (!lower_q.empty()) {
             DecodeContext ctx;
             ctx.max_candidates = 16;
             exp.decoded_candidates = decode(lower_q, ctx);
+            if (exp.decoded_candidates.size() > 16) {
+                exp.decoded_candidates.resize(16);
+            }
         }
         return exp;
     }
