@@ -758,10 +758,6 @@ FLYPY_TEST(E2EPtyAndPipe, FishOscDcsTerminalRepliesKittyCsiUAndLiveFishShell) {
             ::kill(pid, SIGKILL);
             (void)::waitpid(pid, &wstatus, 0);
         }
-        if (!done) {
-            ::kill(pid, SIGKILL);
-            (void)::waitpid(pid, &wstatus, 0);
-        }
         ::close(outer_master);
         ASSERT_TRUE(done);
         EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
@@ -928,4 +924,211 @@ FLYPY_TEST(E2EPtyAndPipe, FishOscDcsTerminalRepliesKittyCsiUAndLiveFishShell) {
                                            screen.size() - after_handshake_pos);
         EXPECT_NE(post_prompt.find("FISH_OK_小鹤双拼_END"), std::string_view::npos);
     }
+}
+
+FLYPY_TEST(E2EPtyAndPipe, PtyResizeBceNoSpacePaddingPrimarySweepAndAltScreenClean) {
+    const auto outer_pty = allocate_pty_nosudo();
+    ASSERT_TRUE(outer_pty.has_value());
+    const int outer_master = outer_pty->master_fd;
+    const int outer_slave = ::open(outer_pty->slave_path.c_str(), O_RDWR | O_NOCTTY);
+    ASSERT_GE(outer_slave, 0);
+
+    struct termios raw_t{};
+    if (::tcgetattr(outer_slave, &raw_t) == 0) {
+        ::cfmakeraw(&raw_t);
+        (void)::tcsetattr(outer_slave, TCSANOW, &raw_t);
+    }
+    struct winsize ws{.ws_row = 24, .ws_col = 120, .ws_xpixel = 0, .ws_ypixel = 0};
+    (void)::ioctl(outer_slave, TIOCSWINSZ, &ws);
+
+    const std::string sz_log =
+        "/tmp/flypy_pty_resize_log_" + std::to_string(static_cast<long>(::getpid())) + ".txt";
+    ::unlink(sz_log.c_str());
+
+    // Deterministic step-synchronized child script (zero blind sleeps):
+    //   startup: emit truncated UTF-8 + `\x1b[r` + aborted CSI + `\x1b[r` (M3), then `PROMPT$ `
+    //   step '1': log `2 10` after tiny 2x10 resize and emit `ACK1`
+    //   step '2': log `29 140` after 30x140 grow and enter `?1049;2004h` (`TUI_BODY`)
+    //   step '3': exit `?1049;2004l` (`BACK_MAIN`, verifying M4 `?2004h` re-assertion & H1 clamp)
+    //   step '4': enter legacy `smcup=\E7\E[1;1H\E[?47h` (`ALT47_IN`)
+    //   step '5': exit legacy `rmcup=\E[?47l\E8` (`ALT47_OUT`, verifying M2 DECSC preservation!) and exit 0
+    const std::string child_script =
+        "stty -echo raw; "
+        "printf '\\344\\033[r\\033[12\\033[rPROMPT$ '; "
+        "dd bs=1 count=1 >/dev/null 2>&1; "
+        "stty size > " + sz_log + "; "
+        "printf 'ACK1'; "
+        "dd bs=1 count=1 >/dev/null 2>&1; "
+        "stty size >> " + sz_log + "; "
+        "printf 'ALT_ENTER\\033[?1049;2004hTUI_BODY'; "
+        "dd bs=1 count=1 >/dev/null 2>&1; "
+        "printf '\\033[?1049;2004lBACK_MAIN'; "
+        "dd bs=1 count=1 >/dev/null 2>&1; "
+        "printf '\\0337\\033[1;1H\\033[?47hALT47_IN'; "
+        "dd bs=1 count=1 >/dev/null 2>&1; "
+        "printf '\\033[?47l\\0338ALT47_OUT'; "
+        "exit 0";
+
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        ::close(outer_master);
+        ::dup2(outer_slave, STDIN_FILENO);
+        ::dup2(outer_slave, STDOUT_FILENO);
+        ::dup2(outer_slave, STDERR_FILENO);
+        if (outer_slave > 2) ::close(outer_slave);
+        execl(FLYPY_BIN_PATH, FLYPY_BIN_PATH, "shell", "--", "/bin/sh", "-c", child_script.c_str(), nullptr);
+        _exit(127);
+    }
+    ::close(outer_slave);
+
+    std::string stream;
+    auto drain_once = [&](int wait_ms) {
+        struct pollfd pfd{.fd = outer_master, .events = POLLIN, .revents = 0};
+        if (::poll(&pfd, 1, wait_ms) > 0 && (pfd.revents & POLLIN) != 0) {
+            char buf[4096];
+            const ssize_t n = ::read(outer_master, buf, sizeof(buf));
+            if (n > 0) stream.append(buf, static_cast<std::size_t>(n));
+        }
+    };
+    auto wait_for = [&](std::string_view needle, std::size_t from_pos = 0, int timeout_ms = 3000) -> bool {
+        const std::int64_t dl = monotonic_ms() + timeout_ms;
+        while (monotonic_ms() < dl) {
+            if (stream.find(needle, from_pos) != std::string::npos) return true;
+            drain_once(20);
+        }
+        return stream.find(needle, from_pos) != std::string::npos;
+    };
+
+    ASSERT_TRUE(wait_for("PROMPT$ "));
+    // M3: Neither truncated `\xE4` nor aborted `\x1b[12` allowed an unclamped `\x1b[r` to leak!
+    EXPECT_EQ(stream.find("\x1b[r"), std::string::npos);
+    EXPECT_NE(stream.find("\xE4\x1b[1;23r"), std::string::npos);
+    EXPECT_NE(stream.find("\x1b[12\x1b[1;23r"), std::string::npos);
+
+    // Toggle English mode (\x00) and verify status bar uses `\x1b[9999;1H` + BCE `\x1b[2K`..`\x1b[K`
+    // with ZERO long runs of trailing padding spaces (which previously soft-wrapped in Kitty!).
+    const std::size_t before_toggle = stream.size();
+    ASSERT_EQ(::write(outer_master, "\x00", 1), 1);
+    ASSERT_TRUE(wait_for("直通模式 (Ctrl+Space 切换中文)\x1b[K\x1b[0m\x1b" "8", before_toggle));
+    EXPECT_NE(stream.find("\x1b[?6l\x1b[?7l\x1b[9999;1H\x1b[0m\x1b[48;5;236;38;5;254m\x1b[2K", before_toggle),
+              std::string::npos);
+    EXPECT_EQ(stream.find("        "), std::string::npos);
+
+    // 1a. Horizontal narrowing above text width (24x120 -> 24x60): `k_rows = 1` primary sweep!
+    const std::size_t before_horiz_pos = stream.size();
+    struct winsize ws_h{.ws_row = 24, .ws_col = 60, .ws_xpixel = 0, .ws_ypixel = 0};
+    (void)::ioctl(outer_master, TIOCSWINSZ, &ws_h);
+    ::kill(pid, SIGWINCH);
+    ASSERT_TRUE(wait_for(
+        "\x1b" "7\x1b[r\x1b" "8\x1b[1B\x1b[1A\x1b" "7\x1b[1B\r\x1b[0m\x1b[J\x1b[1;23r\x1b" "8",
+        before_horiz_pos));
+
+    // 1b. Horizontal narrowing BELOW 39-col status bar width (24x60 -> 24x20, H2):
+    //     `k_rows = ceil(39 / 20) = 2` -> MUST clamp cursor via `\x1b[2B\x1b[2A` and sweep both wrapped rows!
+    const std::size_t before_narrow_pos = stream.size();
+    struct winsize ws_narrow{.ws_row = 24, .ws_col = 20, .ws_xpixel = 0, .ws_ypixel = 0};
+    (void)::ioctl(outer_master, TIOCSWINSZ, &ws_narrow);
+    ::kill(pid, SIGWINCH);
+    ASSERT_TRUE(wait_for(
+        "\x1b" "7\x1b[r\x1b" "8\x1b[2B\x1b[2A\x1b" "7\x1b[1B\r\x1b[0m\x1b[J\x1b[1;23r\x1b" "8",
+        before_narrow_pos));
+
+    // 2. Shrink to tiny 2x10 (< 3 rows disables reserve_row_ and clamps cursor onto row 1 via `\x1b[1A`, M1)
+    const std::size_t before_tiny_pos = stream.size();
+    struct winsize ws_tiny{.ws_row = 2, .ws_col = 10, .ws_xpixel = 0, .ws_ypixel = 0};
+    (void)::ioctl(outer_master, TIOCSWINSZ, &ws_tiny);
+    ::kill(pid, SIGWINCH);
+    ASSERT_TRUE(wait_for("\x1b" "7\x1b[r\x1b" "8\x1b[1A\x1b" "7\x1b[1B\r\x1b[0m\x1b[J\x1b" "8", before_tiny_pos));
+    ASSERT_EQ(::write(outer_master, "1", 1), 1);
+    ASSERT_TRUE(wait_for("ACK1", before_tiny_pos));
+
+    // 3. Grow from unreserved 2x10 back to 30x140 (M1: `!was_reserved && reserve_row_` MUST run primary clamp+sweep!)
+    const std::size_t before_grow_pos = stream.size();
+    struct winsize ws_grow{.ws_row = 30, .ws_col = 140, .ws_xpixel = 0, .ws_ypixel = 0};
+    (void)::ioctl(outer_master, TIOCSWINSZ, &ws_grow);
+    ::kill(pid, SIGWINCH);
+    ASSERT_TRUE(wait_for(
+        "\x1b" "7\x1b[r\x1b" "8\x1b[1B\x1b[1A\x1b" "7\x1b[1B\r\x1b[0m\x1b[J\x1b[1;29r\x1b" "8",
+        before_grow_pos));
+
+    // Trigger alt-screen entry (`?1049;2004h`) and verify primary-screen status bar is erased BEFORE `?1049;2004h`!
+    const std::size_t before_alt_pos = stream.size();
+    ASSERT_EQ(::write(outer_master, "2", 1), 1);
+    ASSERT_TRUE(wait_for("TUI_BODY", before_alt_pos));
+    const std::string_view alt_enter_seg(stream.data() + before_alt_pos, stream.size() - before_alt_pos);
+    const auto pre_clear_idx = alt_enter_seg.find("\x1b" "7\x1b[?6l\x1b[9999;1H\x1b[0m\x1b[2K\x1b" "8");
+    const auto alt_mode_idx = alt_enter_seg.find("\x1b[?1049;2004h");
+    ASSERT_NE(pre_clear_idx, std::string_view::npos);
+    ASSERT_NE(alt_mode_idx, std::string_view::npos);
+    EXPECT_LT(pre_clear_idx, alt_mode_idx);
+
+    // 4. Resize while INSIDE alt-screen (30x140 -> 20x90): MUST NOT emit primary-screen `\x1b[1B\r\x1b[0m\x1b[J`
+    //    (which would erase TUI buffer lines below cursor), and MUST clear row 30 directly!
+    const std::size_t inside_alt_pos = stream.size();
+    struct winsize ws_alt{.ws_row = 20, .ws_col = 90, .ws_xpixel = 0, .ws_ypixel = 0};
+    (void)::ioctl(outer_master, TIOCSWINSZ, &ws_alt);
+    ::kill(pid, SIGWINCH);
+    ASSERT_TRUE(wait_for("\x1b[1;19r", inside_alt_pos));
+    ASSERT_TRUE(wait_for("直通模式", inside_alt_pos));
+    const std::string_view alt_resize_seg(stream.data() + inside_alt_pos, stream.size() - inside_alt_pos);
+    EXPECT_EQ(alt_resize_seg.find("\x1b[1B\r\x1b[0m\x1b[J"), std::string_view::npos);
+    EXPECT_NE(alt_resize_seg.find("\x1b" "7\x1b[?6l\x1b[30;1H\x1b[0m\x1b[2K\x1b" "8"),
+              std::string_view::npos);
+
+    // 5. Exit `?1049;2004l` after height shrink (H1, M4 & M_NEW_1): MUST re-assert outer `\x1b[?2004h`,
+    //    clamp restored primary cursor into `1..19` (`\x1b[1B\x1b[1A...\x1b[1;19r`), AND omit `\x1b[J`
+    //    so multi-line prompts below cursor on `main_linebuf` are preserved intact!
+    const std::size_t before_alt_exit_pos = stream.size();
+    ASSERT_EQ(::write(outer_master, "3", 1), 1);
+    ASSERT_TRUE(wait_for("BACK_MAIN", before_alt_exit_pos));
+    const std::string_view alt_exit_seg(stream.data() + before_alt_exit_pos, stream.size() - before_alt_exit_pos);
+    EXPECT_NE(alt_exit_seg.find(
+                  "\x1b[?1049;2004l\x1b[?2004h\x1b" "7\x1b[r\x1b" "8\x1b[1B\x1b[1A\x1b" "7\x1b[1;19r\x1b" "8"),
+              std::string_view::npos);
+    EXPECT_EQ(alt_exit_seg.find("\x1b[1B\r\x1b[0m\x1b[J"), std::string_view::npos);
+
+    // 6. Legacy `?47h` / `?47l` paired with `\x1b7` / `\x1b8` without resize (M2 & M_NEW_1):
+    //    Verify NO `\x1b7` is injected between `\x1b[?47l` and the child's `\x1b8` (`\x1b[?47l\x1b8` stays contiguous!)
+    //    and NO `\x1b[J` is emitted when no resize happened inside `?47h`!
+    const std::size_t before_47h_pos = stream.size();
+    ASSERT_EQ(::write(outer_master, "4", 1), 1);
+    ASSERT_TRUE(wait_for("ALT47_IN", before_47h_pos));
+    const std::string_view seg_47h(stream.data() + before_47h_pos, stream.size() - before_47h_pos);
+    // Child's `\x1b7\x1b[1;1H\x1b[?47h` must NOT have any injected `\x1b7` before `\x1b[?47h`!
+    EXPECT_NE(seg_47h.find("\x1b" "7\x1b[1;1H\x1b[?47h"), std::string_view::npos);
+
+    const std::size_t before_47l_pos = stream.size();
+    ASSERT_EQ(::write(outer_master, "5", 1), 1);
+    int wstatus = 0;
+    const std::int64_t exit_dl = monotonic_ms() + 4000;
+    bool done = false;
+    while (monotonic_ms() < exit_dl) {
+        drain_once(25);
+        if (::waitpid(pid, &wstatus, WNOHANG) == pid) {
+            done = true;
+            break;
+        }
+    }
+    if (!done) {
+        ::kill(pid, SIGKILL);
+        (void)::waitpid(pid, &wstatus, 0);
+    }
+    ::close(outer_master);
+    ASSERT_TRUE(done);
+    EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    const std::string_view seg_47l(stream.data() + before_47l_pos, stream.size() - before_47l_pos);
+    // `\x1b[?47l\x1b8` MUST appear contiguously before primary `\x1b7\x1b[1;19r\x1b8`, with NO `\x1b[J`!
+    EXPECT_NE(seg_47l.find("\x1b[?47l\x1b" "8\x1b" "7\x1b[1;19r\x1b" "8"),
+              std::string_view::npos);
+    EXPECT_EQ(seg_47l.find("\x1b[1B\r\x1b[0m\x1b[J"), std::string_view::npos);
+
+    FILE* fp = std::fopen(sz_log.c_str(), "rb");
+    ASSERT_TRUE(fp != nullptr);
+    std::string sz_str(64, '\0');
+    sz_str.resize(std::fread(sz_str.data(), 1, sz_str.size(), fp));
+    std::fclose(fp);
+    ::unlink(sz_log.c_str());
+    EXPECT_EQ(sz_str, "2 10\n29 140\n");
 }

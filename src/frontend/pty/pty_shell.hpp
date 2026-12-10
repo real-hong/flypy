@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -58,6 +57,7 @@ private:
     void append_clamped_decstbm(std::string_view csi_params);
     void render_status_bar_to_buf();
     void flush_pending_resize_sequences();
+    void complete_post_alt_restore();
     void process_input_bytes(bool timeout_expired);
     void feed_ime_key(const KeyEvent& kev, std::string_view raw_fallback_bytes);
     void queue_to_child(std::string_view bytes);
@@ -89,9 +89,16 @@ private:
     std::string in_pending_;
     std::int64_t esc_pending_since_ms_ = 0;
     bool in_bracketed_paste_ = false;
+    bool maintain_outer_bracketed_paste_ = false;
+    bool pending_enable_bracketed_paste_ = false;
     bool child_wants_bracketed_paste_ = false;
+    bool child_in_alt_screen_ = false;
+    bool alt_screen_resized_ = false;
+    bool alt_screen_used_47_ = false;
     bool child_pushed_kitty_kbd_ = false;
     bool child_set_kitty_kbd_ = false;
+    bool pending_post_alt_restore_ = false;
+    std::int64_t post_alt_restore_since_ms_ = 0;
     InputCtrlStringState in_ctrl_str_state_ = InputCtrlStringState::None;
     std::int64_t in_ctrl_str_since_ms_ = 0;
 
@@ -101,7 +108,14 @@ private:
     std::string child_esc_buf_;
     std::string child_csi_buf_;
     std::size_t child_str_len_ = 0;
-    int pending_clear_row_ = 0;
+    int last_painted_status_row_ = 0;
+    int last_painted_status_cols_ = 0;
+    int cols_at_last_paint_ = 0;
+    int min_cols_since_paint_ = 0;
+    int pending_alt_clear_row_ = 0;
+    bool pending_primary_below_clear_ = false;
+    bool pending_primary_cursor_clamp_ = false;
+    bool pending_primary_shrink_to_unreserved_ = false;
     bool pending_decstbm_refresh_ = false;
     bool pending_decstbm_reset_ = false;
     bool status_bar_dirty_ = true;

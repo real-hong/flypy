@@ -170,7 +170,7 @@ void PtyShell::update_window_size(int master_fd, int outer_in_fd, int outer_out_
     }
 
     real_rows_ = std::max<int>(2, ws.ws_row);
-    real_cols_ = std::max<int>(20, ws.ws_col);
+    real_cols_ = std::max<int>(4, ws.ws_col);
     reserve_row_ = reserve_row && (real_rows_ >= 3);
     child_rows_ = reserve_row_ ? (real_rows_ - 1) : real_rows_;
 
@@ -190,23 +190,24 @@ void PtyShell::append_clamped_decstbm(std::string_view csi_params) {
         return;
     }
 
-    int top = 1;
-    int bot = child_rows_;
+    long top = 1;
+    long bot = child_rows_;
     if (!csi_params.empty()) {
         const auto semi = csi_params.find(';');
         const std::string_view p1 = (semi == std::string_view::npos) ? csi_params : csi_params.substr(0, semi);
         const std::string_view p2 = (semi == std::string_view::npos) ? std::string_view{} : csi_params.substr(semi + 1);
         if (!p1.empty()) {
             const long v1 = std::strtol(std::string(p1).c_str(), nullptr, 10);
-            if (v1 > 0) top = static_cast<int>(v1);
+            if (v1 > 0) top = v1;
         }
         if (semi != std::string_view::npos && !p2.empty()) {
             const long v2 = std::strtol(std::string(p2).c_str(), nullptr, 10);
-            if (v2 > 0) bot = static_cast<int>(v2);
+            if (v2 > 0) bot = v2;
         }
     }
-    top = std::clamp(top, 1, child_rows_);
-    bot = std::clamp(bot, top, child_rows_);
+    const long max_bot = static_cast<long>(child_rows_);
+    top = std::clamp<long>(top, 1L, max_bot);
+    bot = std::clamp<long>(bot, top, max_bot);
 
     queue_to_stdout("\x1b[" + std::to_string(top) + ";" + std::to_string(bot) + "r");
 }
@@ -243,30 +244,109 @@ void PtyShell::render_status_bar_to_buf() {
     }
 
     // Strictly clamp display width <= real_cols_ - 1 so column `real_cols_` NEVER triggers pending wrap!
-    const int max_w = std::max(4, real_cols_ - 1);
+    // Paint full-row background via BCE (`\x1b[2K` + `<clipped>` + `\x1b[K`) with zero trailing `' '` spaces,
+    // preventing reflowing terminals (Kitty / VTE / WezTerm / Alacritty) from soft-wrapping padding spaces
+    // or setting line-continuation flags during horizontal resizes.
+    const int max_w = std::max(1, real_cols_ - 1);
     const std::string_view clipped = utf8::truncate_to_cols(plain, max_w);
-    const int used_w = utf8::display_width(clipped);
-    const int pad_spaces = std::max(0, max_w - used_w);
+    const int clipped_cols = utf8::display_width(clipped);
 
-    // Use DEC DECSC (\x1b7) + disable Origin Mode (\x1b[?6l) & autowrap (\x1b[?7l) + paint row + DECRC (\x1b8)
+    // Use DEC DECSC (\x1b7) + disable Origin Mode (\x1b[?6l) & autowrap (\x1b[?7l) + CUP 9999;1H
+    // (clamped by terminal to its live bottom row at parse time) + BCE paint + DECRC (\x1b8).
     std::string seq;
-    seq.reserve(clipped.size() + static_cast<std::size_t>(pad_spaces) + 72);
-    seq.append("\x1b" "7\x1b[?6l\x1b[?7l\x1b[");
-    seq.append(std::to_string(real_rows_));
-    seq.append(";1H\x1b[0m\x1b[48;5;236;38;5;254m");
+    seq.reserve(clipped.size() + 64);
+    seq.append("\x1b" "7\x1b[?6l\x1b[?7l\x1b[9999;1H\x1b[0m\x1b[48;5;236;38;5;254m\x1b[2K");
     seq.append(clipped);
-    seq.append(static_cast<std::size_t>(pad_spaces), ' ');
-    seq.append("\x1b[0m\x1b" "8");
+    seq.append("\x1b[K\x1b[0m\x1b" "8");
 
     queue_to_stdout(seq);
+    last_painted_status_row_ = real_rows_;
+    last_painted_status_cols_ = clipped_cols;
+    cols_at_last_paint_ = real_cols_;
+    min_cols_since_paint_ = real_cols_;
     status_bar_dirty_ = false;
 }
 
+void PtyShell::complete_post_alt_restore() {
+    if (!pending_post_alt_restore_) return;
+    pending_post_alt_restore_ = false;
+    post_alt_restore_since_ms_ = 0;
+    if (reserve_row_) {
+        if (alt_screen_resized_) {
+            pending_primary_below_clear_ = true;
+            pending_primary_shrink_to_unreserved_ = false;
+        } else {
+            pending_decstbm_refresh_ = true;
+        }
+        status_bar_dirty_ = true;
+    } else {
+        pending_decstbm_reset_ = true;
+    }
+    alt_screen_resized_ = false;
+    alt_screen_used_47_ = false;
+}
+
 void PtyShell::flush_pending_resize_sequences() {
-    if (pending_clear_row_ > 0) {
-        queue_to_stdout("\x1b" "7\x1b[?6l\x1b[" + std::to_string(pending_clear_row_) +
+    if (pending_enable_bracketed_paste_) {
+        queue_to_stdout("\x1b[?2004h");
+        pending_enable_bracketed_paste_ = false;
+    }
+    if (pending_primary_below_clear_) {
+        if (reserve_row_) {
+            // Compute how many bottom rows `k_rows` the last-painted status bar could have soft-wrapped
+            // across if terminal width narrowed below `last_painted_status_cols_`.
+            int k_rows = 1;
+            if (last_painted_status_cols_ > 0 && min_cols_since_paint_ > 0 &&
+                (cols_at_last_paint_ == 0 || min_cols_since_paint_ < cols_at_last_paint_) &&
+                last_painted_status_cols_ > min_cols_since_paint_) {
+                const int eff_cols = std::max(1, min_cols_since_paint_);
+                const int wrapped = (last_painted_status_cols_ + eff_cols - 1) / eff_cols;
+                k_rows = std::clamp(wrapped, 1, std::max(1, real_rows_ - 1));
+            }
+            // Reset DECSTBM temporarily so CUD/CUU are unclamped, clamp cursor row to <= real_rows_ - k_rows
+            // via exact identity `min(y, real_rows - k) == up_k(down_k(y))`, erase any reflowed/stranded
+            // old status bar rows strictly below the child cursor (`cy + 1 .. real_rows_`), then apply
+            // new `1..child_rows_` DECSTBM and restore child cursor/SGR/DECOM/DECAWM.
+            const std::string k_str = std::to_string(k_rows);
+            queue_to_stdout("\x1b" "7\x1b[r\x1b" "8\x1b[" + k_str + "B\x1b[" + k_str +
+                            "A\x1b" "7\x1b[1B\r\x1b[0m\x1b[J\x1b[1;" +
+                            std::to_string(child_rows_) + "r\x1b" "8");
+        } else if (pending_primary_shrink_to_unreserved_) {
+            // Transitioned from >= 3 rows (reserved status bar on bottom row) down to 2 rows:
+            // clamp cursor onto row 1 so `\x1b[1B\r\x1b[0m\x1b[J` strictly erases row 2 (the old status bar)
+            // without erasing the cursor's own row, and leave DECSTBM reset to full screen `1..2`.
+            queue_to_stdout("\x1b" "7\x1b[r\x1b" "8\x1b[1A\x1b" "7\x1b[1B\r\x1b[0m\x1b[J\x1b" "8");
+        } else {
+            queue_to_stdout("\x1b" "7\x1b[r\x1b" "8");
+        }
+        pending_primary_below_clear_ = false;
+        pending_primary_cursor_clamp_ = false;
+        pending_primary_shrink_to_unreserved_ = false;
+        pending_decstbm_refresh_ = false;
+        pending_decstbm_reset_ = false;
+        last_painted_status_row_ = 0;
+        last_painted_status_cols_ = 0;
+        cols_at_last_paint_ = 0;
+        min_cols_since_paint_ = real_cols_;
+    }
+    if (pending_primary_cursor_clamp_) {
+        if (reserve_row_) {
+            // Clamp restored primary cursor into `1..child_rows_` WITHOUT `\x1b[J` so multi-line prompts
+            // or content below the saved cursor on `main_linebuf` are preserved intact on `?1049l`!
+            queue_to_stdout("\x1b" "7\x1b[r\x1b" "8\x1b[1B\x1b[1A\x1b" "7\x1b[1;" +
+                            std::to_string(child_rows_) + "r\x1b" "8");
+        } else {
+            queue_to_stdout("\x1b" "7\x1b[r\x1b" "8");
+        }
+        pending_primary_cursor_clamp_ = false;
+        pending_decstbm_refresh_ = false;
+        pending_decstbm_reset_ = false;
+    }
+    if (pending_alt_clear_row_ > 0) {
+        queue_to_stdout("\x1b" "7\x1b[?6l\x1b[" + std::to_string(pending_alt_clear_row_) +
                         ";1H\x1b[0m\x1b[2K\x1b" "8");
-        pending_clear_row_ = 0;
+        pending_alt_clear_row_ = 0;
+        last_painted_status_row_ = 0;
     }
     if (pending_decstbm_reset_) {
         queue_to_stdout("\x1b" "7\x1b[r\x1b" "8");
@@ -284,20 +364,33 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
         const auto uch = static_cast<std::uint8_t>(ch);
 
         if (child_state_ == ChildStreamState::Ground) {
+            bool utf8_cont_consumed = false;
             if (child_utf8_rem_ > 0) {
-                queue_to_stdout(std::string_view(&ch, 1));
                 if ((uch & 0xC0u) == 0x80u) {
+                    queue_to_stdout(std::string_view(&ch, 1));
                     --child_utf8_rem_;
+                    utf8_cont_consumed = true;
                 } else {
+                    // Truncated/ill-formed UTF-8 sequence ended before `ch`: reset and reprocess `ch` normally!
                     child_utf8_rem_ = 0;
                 }
-            } else if (uch == 0x1Bu) {
-                child_state_ = ChildStreamState::Esc;
-            } else {
-                queue_to_stdout(std::string_view(&ch, 1));
-                if ((uch & 0xE0u) == 0xC0u) child_utf8_rem_ = 1;
-                else if ((uch & 0xF0u) == 0xE0u) child_utf8_rem_ = 2;
-                else if ((uch & 0xF8u) == 0xF0u) child_utf8_rem_ = 3;
+            }
+            if (!utf8_cont_consumed) {
+                if (uch == 0x1Bu) {
+                    child_state_ = ChildStreamState::Esc;
+                } else {
+                    if (pending_post_alt_restore_) {
+                        complete_post_alt_restore();
+                        flush_pending_resize_sequences();
+                        if (reserve_row && status_bar_dirty_) {
+                            render_status_bar_to_buf();
+                        }
+                    }
+                    queue_to_stdout(std::string_view(&ch, 1));
+                    if (uch >= 0xC2u && uch <= 0xDFu) child_utf8_rem_ = 1;
+                    else if (uch >= 0xE0u && uch <= 0xEFu) child_utf8_rem_ = 2;
+                    else if (uch >= 0xF0u && uch <= 0xF4u) child_utf8_rem_ = 3;
+                }
             }
         } else if (child_state_ == ChildStreamState::Esc) {
             if (ch == '[') {
@@ -312,6 +405,9 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
                 queue_to_stdout(std::string_view(&ch, 1));
                 child_state_ = ChildStreamState::Dcs;
                 child_str_len_ = 0;
+            } else if (uch == 0x1Bu) {
+                // Consecutive ESC: flush prior lone ESC and stay in Esc state for the new one
+                queue_to_stdout("\x1b");
             } else if (uch >= 0x20u && uch <= 0x2Fu) {
                 // ISO-2022 multi-byte ESC sequence with intermediates (e.g. "\x1b(B")
                 child_esc_buf_.assign(1, ch);
@@ -319,14 +415,47 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
             } else {
                 queue_to_stdout("\x1b");
                 queue_to_stdout(std::string_view(&ch, 1));
-                if (ch == 'c' && reserve_row) { // RIS full terminal reset
-                    queue_to_stdout("\x1b[1;" + std::to_string(child_rows_) + "r");
-                    status_bar_dirty_ = true;
+                if (ch == '8' && pending_post_alt_restore_) {
+                    // Child finished `rmcup` (`\x1b[?47l\x1b8`): primary DECSC cursor is now restored!
+                    complete_post_alt_restore();
+                } else if (ch == 'c') { // RIS full terminal reset
+                    child_in_alt_screen_ = false;
+                    alt_screen_resized_ = false;
+                    alt_screen_used_47_ = false;
+                    child_wants_bracketed_paste_ = false;
+                    child_pushed_kitty_kbd_ = false;
+                    child_set_kitty_kbd_ = false;
+                    pending_post_alt_restore_ = false;
+                    post_alt_restore_since_ms_ = 0;
+                    last_painted_status_row_ = 0;
+                    last_painted_status_cols_ = 0;
+                    cols_at_last_paint_ = 0;
+                    if (maintain_outer_bracketed_paste_) {
+                        queue_to_stdout("\x1b[?2004h");
+                    }
+                    if (reserve_row) {
+                        queue_to_stdout("\x1b[1;" + std::to_string(child_rows_) + "r");
+                        status_bar_dirty_ = true;
+                    }
                 }
                 child_state_ = ChildStreamState::Ground;
             }
         } else if (child_state_ == ChildStreamState::EscIntermediate) {
-            if (uch >= 0x20u && uch <= 0x2Fu && child_esc_buf_.size() < 8) {
+            if (uch == 0x1Bu) {
+                queue_to_stdout("\x1b");
+                queue_to_stdout(child_esc_buf_);
+                child_esc_buf_.clear();
+                child_state_ = ChildStreamState::Esc;
+            } else if (uch == 0x18u || uch == 0x1Au || uch >= 0x80u) {
+                queue_to_stdout("\x1b");
+                queue_to_stdout(child_esc_buf_);
+                queue_to_stdout(std::string_view(&ch, 1));
+                child_esc_buf_.clear();
+                child_state_ = ChildStreamState::Ground;
+                if (uch >= 0xC2u && uch <= 0xDFu) child_utf8_rem_ = 1;
+                else if (uch >= 0xE0u && uch <= 0xEFu) child_utf8_rem_ = 2;
+                else if (uch >= 0xF0u && uch <= 0xF4u) child_utf8_rem_ = 3;
+            } else if (uch >= 0x20u && uch <= 0x2Fu && child_esc_buf_.size() < 8) {
                 child_esc_buf_.push_back(ch);
             } else {
                 queue_to_stdout("\x1b");
@@ -336,15 +465,65 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
                 child_state_ = ChildStreamState::Ground;
             }
         } else if (child_state_ == ChildStreamState::Csi) {
-            if (uch >= 0x40u && uch <= 0x7Eu) {
+            if (uch == 0x1Bu) {
+                // Aborted incomplete CSI immediately followed by a new ESC sequence (e.g. `\x1b[12\x1b[r`)
+                queue_to_stdout("\x1b[");
+                queue_to_stdout(child_csi_buf_);
+                child_csi_buf_.clear();
+                child_state_ = ChildStreamState::Esc;
+            } else if (uch >= 0x40u && uch <= 0x7Eu) {
                 // Final CSI byte reached!
                 if (ch == 'r' && is_decstbm_params(child_csi_buf_)) {
                     // Inline rewrite genuine DECSTBM (\x1b[top;botr) without touching XTRESTORE (\x1b[?Pm r) or DECCARA!
                     append_clamped_decstbm(child_csi_buf_);
                 } else {
+                    bool saw_alt_1049 = false;
+                    bool saw_alt_47_or_1047 = false;
+                    bool saw_1048 = false;
+                    bool saw_2004 = false;
+                    if ((ch == 'h' || ch == 'l') && child_csi_buf_.starts_with("?")) {
+                        std::string_view rem(child_csi_buf_.data() + 1, child_csi_buf_.size() - 1);
+                        if (is_decstbm_params(rem)) {
+                            while (!rem.empty()) {
+                                const auto semi = rem.find(';');
+                                const std::string_view tok = (semi == std::string_view::npos) ? rem : rem.substr(0, semi);
+                                if (tok == "2004") {
+                                    saw_2004 = true;
+                                    child_wants_bracketed_paste_ = (ch == 'h');
+                                } else if (tok == "1049") {
+                                    saw_alt_1049 = true;
+                                } else if (tok == "47" || tok == "1047") {
+                                    saw_alt_47_or_1047 = true;
+                                } else if (tok == "1048") {
+                                    saw_1048 = true;
+                                }
+                                if (semi == std::string_view::npos) break;
+                                rem.remove_prefix(semi + 1);
+                            }
+                        }
+                    }
+                    const bool saw_alt_screen_mode = saw_alt_1049 || saw_alt_47_or_1047;
+
+                    // Erase primary-screen bottom status bar BEFORE switching into `?1049h` (which saves cursor
+                    // internally without touching a preceding child `\x1b7`), so resizes while inside vim/less/htop
+                    // never reflow a background status bar in `main_linebuf`. (For legacy `?47h`/`?1047h`, skip
+                    // pre-entry `\x1b7..\x1b8` so `smcup=\E7\E[?47h` primary DECSC is never clobbered!)
+                    if (saw_alt_1049 && ch == 'h' && !child_in_alt_screen_ && reserve_row) {
+                        queue_to_stdout("\x1b" "7\x1b[?6l\x1b[9999;1H\x1b[0m\x1b[2K\x1b" "8");
+                        last_painted_status_row_ = 0;
+                        last_painted_status_cols_ = 0;
+                        cols_at_last_paint_ = 0;
+                    }
+
                     queue_to_stdout("\x1b[");
                     queue_to_stdout(child_csi_buf_);
                     queue_to_stdout(std::string_view(&ch, 1));
+
+                    // Keep outer terminal Bracketed Paste (`?2004h`) enabled even when a child TUI turns off
+                    // its own `?2004l` on exit, so pasting in shells like CentOS 7 bash 4.2 stays protected!
+                    if (saw_2004 && ch == 'l' && maintain_outer_bracketed_paste_) {
+                        queue_to_stdout("\x1b[?2004h");
+                    }
 
                     if (ch == 'J') {
                         // \x1b[J, \x1b[0J, \x1b[2J, \x1b[3J erase display (including bottom row!)
@@ -352,17 +531,66 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
                             child_csi_buf_ == "2" || child_csi_buf_ == "3") {
                             status_bar_dirty_ = true;
                         }
-                    } else if ((ch == 'h' || ch == 'l') && child_csi_buf_.starts_with("?")) {
-                        if (child_csi_buf_ == "?2004") {
-                            child_wants_bracketed_paste_ = (ch == 'h');
-                        } else if (child_csi_buf_ == "?1049" || child_csi_buf_ == "?47" ||
-                                   child_csi_buf_ == "?1047") {
+                    } else if (saw_alt_screen_mode) {
+                        const bool was_in_alt = child_in_alt_screen_;
+                        child_in_alt_screen_ = (ch == 'h');
+                        pending_alt_clear_row_ = 0;
+                        last_painted_status_row_ = 0;
+                        last_painted_status_cols_ = 0;
+                        cols_at_last_paint_ = 0;
+                        if (ch == 'h') {
+                            if (!was_in_alt) {
+                                alt_screen_resized_ = false;
+                                alt_screen_used_47_ = !saw_alt_1049;
+                            }
+                            pending_post_alt_restore_ = false;
+                            post_alt_restore_since_ms_ = 0;
+                            pending_primary_below_clear_ = false;
+                            pending_primary_cursor_clamp_ = false;
+                            pending_primary_shrink_to_unreserved_ = false;
                             if (reserve_row) {
-                                // Wrap DECSTBM in DECSC/DECRC (\x1b7..\x1b8) so ?1049l's restored cursor is NOT homed to (1,1)!
                                 queue_to_stdout("\x1b" "7\x1b[1;" + std::to_string(child_rows_) + "r\x1b" "8");
                                 status_bar_dirty_ = true;
                             }
+                        } else {
+                            // Exiting alt-screen (`ch == 'l'`):
+                            if (saw_alt_1049 || saw_1048) {
+                                // `?1049l` (or `?47;1048l`) already restored the primary cursor!
+                                pending_post_alt_restore_ = false;
+                                post_alt_restore_since_ms_ = 0;
+                                if (reserve_row) {
+                                    if (!alt_screen_resized_) {
+                                        // Zero resize occurred inside alt-screen: re-apply DECSTBM wrapped in
+                                        // DECSC/DECRC without `\x1b[J` so all primary lines below cursor stay intact!
+                                        queue_to_stdout("\x1b" "7\x1b[1;" + std::to_string(child_rows_) + "r\x1b" "8");
+                                    } else if (!alt_screen_used_47_) {
+                                        // Resized inside `?1049h` (primary status bar was already pre-cleared on entry):
+                                        // clamp restored primary cursor into `1..child_rows_` WITHOUT `\x1b[J`!
+                                        pending_primary_cursor_clamp_ = true;
+                                    } else {
+                                        // Resized inside legacy `?47;1048`: clamp cursor and sweep old primary status bar
+                                        pending_primary_below_clear_ = true;
+                                        pending_primary_shrink_to_unreserved_ = false;
+                                    }
+                                    status_bar_dirty_ = true;
+                                } else {
+                                    pending_decstbm_reset_ = true;
+                                }
+                                alt_screen_resized_ = false;
+                                alt_screen_used_47_ = false;
+                            } else if (reserve_row) {
+                                // `?47l` / `?1047l` without `1048`: defer primary `\x1b7..\x1b8` until after
+                                // child's trailing `\x1b8` / `\x1b[?1048l` (`rmcup=\E[2J\E[?47l\E8`)!
+                                pending_post_alt_restore_ = true;
+                                post_alt_restore_since_ms_ = monotonic_ms();
+                            } else {
+                                pending_decstbm_reset_ = true;
+                                alt_screen_resized_ = false;
+                                alt_screen_used_47_ = false;
+                            }
                         }
+                    } else if (saw_1048 && ch == 'l' && pending_post_alt_restore_) {
+                        complete_post_alt_restore();
                     } else if (ch == 'u' && !child_csi_buf_.empty()) {
                         // Track child Kitty keyboard protocol activation (`\x1b[=5u`, `\x1b[>1u`, `\x1b[<u`)
                         const char p0 = child_csi_buf_.front();
@@ -379,6 +607,19 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
                 }
                 child_csi_buf_.clear();
                 child_state_ = ChildStreamState::Ground;
+            } else if (uch == 0x18u || uch == 0x1Au || uch >= 0x80u) {
+                // ECMA-48 CAN/SUB or non-ASCII byte aborts incomplete CSI sequence immediately
+                queue_to_stdout("\x1b[");
+                queue_to_stdout(child_csi_buf_);
+                queue_to_stdout(std::string_view(&ch, 1));
+                child_csi_buf_.clear();
+                child_state_ = ChildStreamState::Ground;
+                if (uch >= 0xC2u && uch <= 0xDFu) child_utf8_rem_ = 1;
+                else if (uch >= 0xE0u && uch <= 0xEFu) child_utf8_rem_ = 2;
+                else if (uch >= 0xF0u && uch <= 0xF4u) child_utf8_rem_ = 3;
+            } else if (uch < 0x20u) {
+                // DEC STD 070 / VT100: C0 controls (other than ESC/CAN/SUB) execute out-of-band inside CSI
+                queue_to_stdout(std::string_view(&ch, 1));
             } else {
                 if (child_csi_buf_.size() < 64) {
                     child_csi_buf_.push_back(ch);
@@ -419,8 +660,11 @@ void PtyShell::filter_child_output(std::string_view chunk, bool reserve_row) {
             }
         }
 
-        if (child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
-            if (pending_clear_row_ > 0 || pending_decstbm_reset_ || pending_decstbm_refresh_) {
+        if (!pending_post_alt_restore_ &&
+            child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
+            if (pending_enable_bracketed_paste_ || pending_primary_below_clear_ ||
+                pending_primary_cursor_clamp_ || pending_alt_clear_row_ > 0 ||
+                pending_decstbm_reset_ || pending_decstbm_refresh_) {
                 flush_pending_resize_sequences();
             }
             if (reserve_row && status_bar_dirty_) {
@@ -935,7 +1179,7 @@ void PtyShell::process_input_bytes(bool timeout_expired) {
         feed_ime_key(KeyEvent::ascii(ch), std::string_view(&ch, 1));
     }
 
-    if (reserve_row_ && status_bar_dirty_ &&
+    if (reserve_row_ && status_bar_dirty_ && !pending_post_alt_restore_ &&
         child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
         render_status_bar_to_buf();
     }
@@ -1064,6 +1308,8 @@ int PtyShell::run(const PtyShellOptions& opts) {
     }
 
     // Parent loop: initialize outer scroll region & bracketed paste mode
+    maintain_outer_bracketed_paste_ = (reserve_row_ || outer_is_tty);
+    min_cols_since_paint_ = real_cols_;
     if (reserve_row_) {
         queue_to_stdout("\x1b[?2004h\x1b[1;" + std::to_string(child_rows_) + "r");
         render_status_bar_to_buf();
@@ -1090,21 +1336,52 @@ int PtyShell::run(const PtyShellOptions& opts) {
         if (g_pty_sigwinch != 0) {
             g_pty_sigwinch = 0;
             const int prev_real_rows = real_rows_;
+            const int prev_real_cols = real_cols_;
             const bool was_reserved = reserve_row_;
             update_window_size(master_fd, in_fd, out_fd, opts.reserve_status_row);
+            if (reserve_row_ && !maintain_outer_bracketed_paste_) {
+                maintain_outer_bracketed_paste_ = true;
+                pending_enable_bracketed_paste_ = true;
+            }
+            if (min_cols_since_paint_ > 0) {
+                min_cols_since_paint_ = std::min(min_cols_since_paint_, real_cols_);
+            } else {
+                min_cols_since_paint_ = real_cols_;
+            }
 
-            if (was_reserved && (prev_real_rows != real_rows_ || !reserve_row_)) {
-                pending_clear_row_ = prev_real_rows;
+            if (child_in_alt_screen_) {
+                if (prev_real_rows != real_rows_ || prev_real_cols != real_cols_) {
+                    alt_screen_resized_ = true;
+                }
+                if (was_reserved && (prev_real_rows != real_rows_ || !reserve_row_)) {
+                    if (pending_alt_clear_row_ == 0) {
+                        pending_alt_clear_row_ =
+                            (last_painted_status_row_ > 0) ? last_painted_status_row_ : prev_real_rows;
+                    }
+                }
+            } else {
+                if ((was_reserved &&
+                     (prev_real_rows != real_rows_ || prev_real_cols != real_cols_ || !reserve_row_)) ||
+                    (!was_reserved && reserve_row_)) {
+                    pending_primary_below_clear_ = true;
+                    if (was_reserved && !reserve_row_) {
+                        pending_primary_shrink_to_unreserved_ = true;
+                    } else if (reserve_row_) {
+                        pending_primary_shrink_to_unreserved_ = false;
+                    }
+                }
             }
             if (was_reserved && !reserve_row_) {
                 pending_decstbm_reset_ = true;
                 pending_decstbm_refresh_ = false;
             } else if (reserve_row_) {
                 pending_decstbm_refresh_ = true;
+                pending_decstbm_reset_ = false;
                 status_bar_dirty_ = true;
             }
 
-            if (child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
+            if (!pending_post_alt_restore_ &&
+                child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
                 flush_pending_resize_sequences();
                 if (reserve_row_ && status_bar_dirty_) {
                     render_status_bar_to_buf();
@@ -1139,11 +1416,19 @@ int PtyShell::run(const PtyShellOptions& opts) {
         if (esc_pending_since_ms_ != 0) {
             const std::int64_t elapsed = monotonic_ms() - esc_pending_since_ms_;
             timeout_ms = static_cast<int>(std::max<std::int64_t>(0, 25 - elapsed));
-        } else if (in_ctrl_str_state_ != InputCtrlStringState::None && in_ctrl_str_since_ms_ != 0) {
-            const std::int64_t elapsed = monotonic_ms() - in_ctrl_str_since_ms_;
-            timeout_ms = static_cast<int>(std::max<std::int64_t>(0, 500 - elapsed));
-        } else if (user_dict_.is_dirty()) {
-            timeout_ms = 500;
+        }
+        if (pending_post_alt_restore_ && post_alt_restore_since_ms_ != 0) {
+            const std::int64_t elapsed = monotonic_ms() - post_alt_restore_since_ms_;
+            const int alt_rem = static_cast<int>(std::max<std::int64_t>(0, 25 - elapsed));
+            timeout_ms = std::min(timeout_ms, alt_rem);
+        }
+        if (timeout_ms == 2000) {
+            if (in_ctrl_str_state_ != InputCtrlStringState::None && in_ctrl_str_since_ms_ != 0) {
+                const std::int64_t elapsed = monotonic_ms() - in_ctrl_str_since_ms_;
+                timeout_ms = static_cast<int>(std::max<std::int64_t>(0, 500 - elapsed));
+            } else if (user_dict_.is_dirty()) {
+                timeout_ms = 500;
+            }
         }
 
         const int prc = ::poll(pfds, 4, timeout_ms);
@@ -1254,6 +1539,18 @@ int PtyShell::run(const PtyShellOptions& opts) {
             }
         }
 
+        if (pending_post_alt_restore_ &&
+            (!child_pty_open ||
+             (post_alt_restore_since_ms_ != 0 && (monotonic_ms() - post_alt_restore_since_ms_) >= 25))) {
+            if (child_state_ == ChildStreamState::Ground && child_utf8_rem_ == 0) {
+                complete_post_alt_restore();
+                flush_pending_resize_sequences();
+                if (reserve_row_ && status_bar_dirty_) {
+                    render_status_bar_to_buf();
+                }
+            }
+        }
+
         (void)user_dict_.flush_if_due(monotonic_ms(), 3000);
     }
 
@@ -1265,12 +1562,12 @@ int PtyShell::run(const PtyShellOptions& opts) {
     if (reserve_row_) {
         const std::string cleanup =
             kitty_kbd_reset +
-            "\x1b" "7\x1b[?6l\x1b[" + std::to_string(real_rows_) + ";1H\x1b[0m\x1b[2K\x1b[1;" +
-            std::to_string(real_rows_) + "r\x1b" "8\x1b[?7h\x1b[?25h\x1b[?2004l";
+            "\x1b" "7\x1b[?6l\x1b[9999;1H\x1b[0m\x1b[2K\x1b" "8"
+            "\x1b" "7\x1b[r\x1b" "8\x1b[?7h\x1b[?25h\x1b[?2004l";
         (void)::write(out_fd, cleanup.data(), cleanup.size());
-    } else if (outer_is_tty || !kitty_kbd_reset.empty()) {
+    } else if (maintain_outer_bracketed_paste_ || !kitty_kbd_reset.empty()) {
         std::string cleanup = kitty_kbd_reset;
-        if (outer_is_tty) cleanup.append("\x1b[?2004l");
+        if (maintain_outer_bracketed_paste_) cleanup.append("\x1b[?2004l");
         if (!cleanup.empty()) {
             (void)::write(out_fd, cleanup.data(), cleanup.size());
         }
